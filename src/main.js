@@ -483,11 +483,13 @@ function home() {
   const inOneWeek = new Date(Date.now() + 7 * 86400_000);
   inOneWeek.setHours(19, 0, 0, 0);
   $('start').value = localInput(inOneWeek);
-  // A plain browser tab cannot create an event, so the demo is the first thing to press there.
+  // A plain browser tab has no wallet, so it cannot create an event: offer the demo and the way in instead of the form.
   if (!isMiniappMode()) {
-    $('create-form').before($('demo-link'));
+    $('outside').before($('demo-link'));
     $('demo-link').classList.remove('secondary');
-    document.querySelector('#create-form [type=submit]').classList.add('secondary');
+    $('enter').href = `https://circles.gnosis.io/playground?url=${encodeURIComponent(appUrl)}`;
+    $('outside').classList.remove('hidden');
+    $('create-form').classList.add('hidden');
   }
   const mine = store.get('events', []).map((raw) => [raw, decodeEvent(raw)]).filter(([, e]) => e);
   $('mine').classList.toggle('hidden', !mine.length);

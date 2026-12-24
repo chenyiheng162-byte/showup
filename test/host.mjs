@@ -297,6 +297,10 @@ try {
   await until(`return $('badge').textContent === 'Not signed in'`, 'signed-out home');
   await app(`$('title').value = 'x'; $('create-form').requestSubmit();`);
   await until(`return $('status').textContent.startsWith('Sign in to Circles first')`, 'signed-out create');
+  // Outside Circles the form could only end in an error, so the page offers the demo and the way in.
+  await go(`${base}/`);
+  await until(`return !$('outside').classList.contains('hidden') && $('create-form').classList.contains('hidden')`, 'home outside Circles');
+  assert.equal(await app(`return new URL($('enter').href).searchParams.get('url')`), `${base}/`);
   await go(`${base}/?data=broken`);
   await until(`return $('status').textContent.includes('damaged') && !$('home').classList.contains('hidden')`, 'damaged link');
   const frames = [];
