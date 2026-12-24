@@ -54,3 +54,4 @@ video { width:100%; border-radius:14px; background:#000; aspect-ratio:1; object-
 .roles { display:grid; grid-template-columns:repeat(3,1fr); gap:6px; margin:0 0 14px; }
 .roles button { margin:0; padding:10px 4px; background:#eee6e0; color:var(--ink); font-size:.9rem; }
 .roles button[aria-pressed=true] { background:var(--accent); color:#fff; }
+#home #demo-link { margin-bottom:8px; }

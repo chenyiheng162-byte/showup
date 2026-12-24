@@ -3,7 +3,10 @@ import { makeEvent, newSecret, ticketHash } from './core.js';
 
 export function makeDemo() {
   const now = Math.floor(Date.now() / 1000);
-  const event = makeEvent({ to: '0x00000000000000000000000000000000000000d0', title: 'Community dinner', place: 'Invented place', start: now + 3600, price: '5', cap: 8, deposit: true });
+  // Dinner tomorrow evening, whatever time the judge or visitor opens the demo.
+  const dinner = new Date((now + 86400) * 1000);
+  dinner.setHours(19, 0, 0, 0);
+  const event = makeEvent({ to: '0x00000000000000000000000000000000000000d0', title: 'Community dinner', place: 'Invented place', start: Math.floor(dinner.getTime() / 1000), price: '5', cap: 8, deposit: true });
   const people = ['Ada', 'Bruno', 'Chidi', 'Dilan', 'Eva'];
   const names = new Map();
   const secrets = [];

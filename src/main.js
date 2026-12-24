@@ -204,6 +204,7 @@ function renderGuests() {
   const inside = guests.filter((g) => g.seat && seen[g.hash]).length;
   $('summary').textContent = `${seatsTaken(guests)} paid · ${inside} checked in · ${guests.filter((g) => g.state === 'returned').length} returned`;
   const batch = nextReturns();
+  $('fade').classList.toggle('hidden', !event.deposit || !guests.some((g) => g.state !== 'returned' && returnAmount(g) < g.amount));
   $('return-all').classList.toggle('hidden', !event.deposit || batch.length < 2);
   $('return-all').disabled = busy;
   $('return-all').textContent = `Return ${batch.length} deposits at once · ${formatCrc(batch.reduce((n, g) => n + returnAmount(g), 0n))} CRC`;
@@ -482,6 +483,12 @@ function home() {
   const inOneWeek = new Date(Date.now() + 7 * 86400_000);
   inOneWeek.setHours(19, 0, 0, 0);
   $('start').value = localInput(inOneWeek);
+  // A plain browser tab cannot create an event, so the demo is the first thing to press there.
+  if (!isMiniappMode()) {
+    $('create-form').before($('demo-link'));
+    $('demo-link').classList.remove('secondary');
+    document.querySelector('#create-form [type=submit]').classList.add('secondary');
+  }
   const mine = store.get('events', []).map((raw) => [raw, decodeEvent(raw)]).filter(([, e]) => e);
   $('mine').classList.toggle('hidden', !mine.length);
   $('mine-list').replaceChildren(...mine.map(([raw, e]) => el('li', {}, el('a', {
