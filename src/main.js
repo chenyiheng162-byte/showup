@@ -127,13 +127,16 @@ function render() {
   $('guest').classList.toggle('hidden', own);
   $('organizer').classList.toggle('hidden', !own);
   const have = myTickets().length > 0;
-  $('buy').disabled = !me || busy || over || !free;
-  $('buy').textContent = !me ? (isMiniappMode() ? 'Sign in to RSVP' : 'Open in Circles to RSVP')
-    : over ? 'This event is over'
-      : free === 0 ? 'Sold out'
-        : `${have ? 'Pay for one more person' : event.deposit ? 'Pay deposit' : 'Buy ticket'} · ${formatCrc(event.price)} CRC`;
+  const closed = over ? 'This event is over' : free === 0 ? 'Sold out' : '';
+  // A plain browser tab has no wallet: a link into Circles, not a button that cannot be pressed.
+  const outside = !demo && !me && !isMiniappMode() && !closed;
+  $('open-circles').classList.toggle('hidden', !outside);
+  $('open-circles').href = hostLink(appUrl, event);
+  $('buy').disabled = !me || busy || Boolean(closed) || free === null;
+  $('buy').textContent = closed || (!me ? 'Sign in to RSVP'
+    : `${have ? 'Pay for one more person' : event.deposit ? 'Pay deposit' : 'Buy ticket'} · ${formatCrc(event.price)} CRC`);
   $('buy').classList.toggle('secondary', have);
-  $('buy').classList.toggle('hidden', have && free === 0);
+  $('buy').classList.toggle('hidden', outside || (have && free === 0));
   $('signup').classList.toggle('hidden', Boolean(me) || !isMiniappMode());
   renderTickets();
   if (own) renderGuests();

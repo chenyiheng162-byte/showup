@@ -301,6 +301,15 @@ try {
   await go(`${base}/`);
   await until(`return !$('outside').classList.contains('hidden') && $('create-form').classList.contains('hidden')`, 'home outside Circles');
   assert.equal(await app(`return new URL($('enter').href).searchParams.get('url')`), `${base}/`);
+  // A shared event link opened in a plain browser leads into Circles instead of ending at a greyed-out button.
+  const later = makeEvent({ to: pair.org, title: 'Plain browser', place: '', start: Math.floor(Date.now() / 1000) + 3600, price: '0.05', cap: 3, deposit: true });
+  await go(`${base}/?data=${encodeURIComponent(encodeEvent(later))}`);
+  await until(`return !$('open-circles').classList.contains('hidden') && $('buy').classList.contains('hidden') && $('ev-seats').textContent === '3 of 3 places left'`, 'event link outside Circles');
+  const way = new URL(new URL(await app(`return $('open-circles').href`)).searchParams.get('url'));
+  assert.equal(way.searchParams.get('data'), encodeEvent(later), 'the link keeps the event');
+  const past = makeEvent({ to: pair.org, title: 'Past', place: '', start: Math.floor(Date.now() / 1000) - 86400, price: '0.05', cap: 3, deposit: true }, 0);
+  await go(`${base}/?data=${encodeURIComponent(encodeEvent(past))}`);
+  await until(`return $('buy').textContent === 'This event is over' && $('open-circles').classList.contains('hidden')`, 'past event outside Circles');
   await go(`${base}/?data=broken`);
   await until(`return $('status').textContent.includes('damaged') && !$('home').classList.contains('hidden')`, 'damaged link');
   const frames = [];
