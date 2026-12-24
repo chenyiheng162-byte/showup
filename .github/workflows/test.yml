@@ -17,6 +17,10 @@ jobs:
       - run: npm run test:host
         env:
           CHROME: google-chrome
+          FRAMES: frames.json
+      # The demo video shows this very build.
+      - run: sudo apt-get update -q && sudo apt-get install -yq ffmpeg
+      - run: node test/film.mjs frames.json dist/demo.mp4
       - uses: actions/upload-artifact@v6
         with:
           name: site
