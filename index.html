@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="referrer" content="no-referrer" />
+  <meta name="description" content="RSVP deposits and tickets in CRC, with a QR check-in at the door. No backend." />
+  <title>ShowUp — RSVP deposits and tickets in CRC</title>
+  <link rel="icon" href="./logo.svg" />
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <main>
+    <header><a id="home-link" href="./"><h1>ShowUp</h1></a><span id="badge" class="badge">…</span></header>
+    <div id="demo-note" class="hidden">
+      <p class="status">Demo with invented guests. Nothing here is read from or sent to the chain.</p>
+      <div class="roles" role="group" aria-label="See the event as">
+        <button type="button" data-role="guest">1 Guest</button>
+        <button type="button" data-role="door">2 Door</button>
+        <button type="button" data-role="organizer">3 Organizer</button>
+      </div>
+    </div>
+
+    <section id="home" class="hidden">
+      <div class="card">
+        <p class="big">People who pay a small deposit turn up.</p>
+        <p class="muted">Guests put down a few CRC to RSVP. You scan their ticket at the door, then send the deposit back. Or sell ordinary tickets.</p>
+        <form id="create-form">
+          <label>Event name <input id="title" maxlength="60" required placeholder="Community dinner" /></label>
+          <label>Where <input id="place" maxlength="80" placeholder="Kitchen, 2nd floor" /></label>
+          <label>Starts <input id="start" type="datetime-local" required /></label>
+          <div class="row">
+            <label>CRC per person <input id="price" inputmode="decimal" required value="5" /></label>
+            <label>Places <input id="cap" type="number" min="1" max="300" value="30" required /></label>
+          </div>
+          <fieldset>
+            <label class="pick"><input type="radio" name="kind" value="d" checked /> <span><b>Deposit</b><br />I return it to guests who show up</span></label>
+            <label class="pick"><input type="radio" name="kind" value="t" /> <span><b>Ticket</b><br />I keep the payment</span></label>
+          </fieldset>
+          <button type="submit">Create event</button>
+        </form>
+        <a id="demo-link" class="button secondary" href="?demo=1">Try the demo, no wallet needed</a>
+      </div>
+      <div id="mine" class="card hidden"><h2>Your events</h2><ul id="mine-list"></ul></div>
+    </section>
+
+    <section id="event" class="hidden">
+      <div class="card">
+        <h2 id="ev-title"></h2>
+        <p id="ev-when"></p>
+        <p id="ev-place" class="muted"></p>
+        <p id="ev-price" class="big"></p>
+        <p id="ev-kind" class="muted"></p>
+        <p class="muted">CRC goes to <span id="ev-to" class="mono"></span></p>
+        <p id="ev-seats" class="muted">Checking the chain…</p>
+
+        <div id="guest">
+          <button id="buy" type="button" disabled></button>
+          <button id="signup" type="button" class="secondary hidden">Create a free Circles account</button>
+          <button id="copy-ask" type="button" class="secondary hidden">Copy a message for the organizer</button>
+        </div>
+      </div>
+
+      <div id="tickets"></div>
+
+      <div id="organizer" class="hidden">
+        <div class="card real">
+          <h2>Invite people</h2>
+          <img id="qr" class="qr" alt="QR code that opens this event in Circles" />
+          <input id="link" readonly aria-label="Event link" />
+          <button id="copy-link" type="button">Copy event link</button>
+          <p class="muted">Keep this link. There is no server, so the link is the event.</p>
+        </div>
+        <div class="card real">
+          <h2>At the door</h2>
+          <p class="muted">Open the door page in your phone's own browser, because Circles gives mini apps no camera. It holds no wallet and cannot move CRC.</p>
+          <a id="open-door" class="button" target="_blank" rel="noreferrer">Open door page</a>
+          <button id="copy-door" type="button" class="secondary">Copy door link for a helper</button>
+        </div>
+        <div class="card">
+          <h2>Guests</h2>
+          <p id="summary" class="muted"></p>
+          <button id="return-all" type="button" class="hidden"></button>
+          <ul id="guests" class="guests"></ul>
+          <button id="refresh" type="button" class="secondary">Refresh</button>
+          <details class="real">
+            <summary>Bring check-ins from the door</summary>
+            <form id="import-form">
+              <label>Check-in code from the door page <input id="import" autocomplete="off" placeholder="SHOWUP-IN:…" /></label>
+              <button type="submit" class="secondary">Add check-ins</button>
+            </form>
+          </details>
+          <details class="real">
+            <summary>A guest cannot pay? Accept their CRC</summary>
+            <p class="muted">Trusting an address means you accept that person's own CRC as payment for 30 days. Only add people you know.</p>
+            <form id="trust-form">
+              <label>Guest's Circles address <input id="friend" maxlength="42" placeholder="0x…" autocomplete="off" /></label>
+              <button type="submit" class="secondary">Trust for 30 days</button>
+            </form>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <section id="door" class="hidden">
+      <div class="card">
+        <h2 id="door-title"></h2>
+        <p class="count"><b id="door-count">0</b> <span id="door-total"></span></p>
+        <div id="verdict" class="verdict hidden" role="status" aria-live="assertive"><b id="verdict-main"></b><span id="verdict-sub"></span></div>
+        <video id="video" class="hidden" playsinline muted></video>
+        <button id="scan" type="button">Scan tickets</button>
+        <div id="demo-scans" class="hidden">
+          <button type="button" class="secondary" data-demo="ok">Demo: scan a guest's ticket</button>
+          <button type="button" class="secondary" data-demo="again">Demo: scan the same ticket again</button>
+          <button type="button" class="secondary" data-demo="forged">Demo: scan a forged ticket</button>
+        </div>
+        <p id="door-fresh" class="muted"></p>
+      </div>
+      <div class="card">
+        <h2>Guest list</h2>
+        <p class="muted">Dead phone battery? Find the guest here and tap Check in.</p>
+        <input id="search" type="search" placeholder="Name, address or ticket number" aria-label="Search guests" />
+        <ul id="door-guests" class="guests"></ul>
+        <button id="copy-checkins" type="button" class="secondary">Copy check-in code</button>
+        <p class="muted">Check-ins stay on this phone. Paste the code into the organizer view to return deposits, or into a second door page to merge both lists.</p>
+        <form id="door-import-form">
+          <label>Merge a check-in code <input id="door-import" autocomplete="off" placeholder="SHOWUP-IN:…" /></label>
+          <button type="submit" class="secondary">Merge</button>
+        </form>
+      </div>
+    </section>
+
+    <p id="status" class="status hidden" role="status"></p>
+  </main>
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>

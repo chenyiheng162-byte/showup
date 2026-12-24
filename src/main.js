@@ -1,0 +1,545 @@
+import { onWalletChange, sendTransactions, isMiniappMode, onAppData, requestCreateAccount } from '@aboutcircles/miniapp-sdk';
+import QRCode from 'qrcode';
+import { getAddress } from 'viem';
+import {
+  makeEvent, decodeEvent, encodeEvent, formatCrc, hostLink, doorLink, ticketLink, newSecret, isSecret, ticketHash, payNote, backNote, ticketCode,
+  streamedAmount, seatsTaken, returnAmount, checkTicket, exportCheckins, importCheckins, trustTx, TRUST_DAYS, nextBatch,
+} from './core.js';
+import { buildTransfer, buildBatch, guestList, loadNames, waitReceipt } from './chain.js';
+import { makeDemo } from './demo.js';
+import { startScanner } from './door.js';
+
+const $ = (id) => document.getElementById(id);
+const short = (a) => `${a.slice(0, 6)}…${a.slice(-4)}`;
+const ticketNo = (hash) => hash.slice(0, 6).toUpperCase();
+const appUrl = location.origin + location.pathname;
+const params = new URLSearchParams(location.search);
+const RECENT = 10 * 60_000;
+
+let me = null;
+let event = null;
+let guests = null; // null until the first successful read
+let truncated = false;
+let names = new Map();
+let busy = false;
+let demo = null;
+let stopScanner = null;
+
+// ---------- small helpers ----------
+
+/** localStorage that survives being blocked: values then live for this visit only. */
+const memory = new Map();
+const store = {
+  get(key, fallback) {
+    try { return JSON.parse(localStorage.getItem(`showup:${key}`)) ?? memory.get(key) ?? fallback; } catch { return memory.get(key) ?? fallback; }
+  },
+  set(key, value) {
+    memory.set(key, value);
+    if (demo) return true;
+    try { localStorage.setItem(`showup:${key}`, JSON.stringify(value)); return true; } catch { return false; }
+  },
+};
+
+function el(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+}
+
+function status(text, kind = 'info') {
+  $('status').textContent = text;
+  $('status').className = text ? `status ${kind}` : 'status hidden';
+  if (text) $('status').scrollIntoView?.({ block: 'nearest' });
+}
+
+async function copy(text, done) {
+  try {
+    await navigator.clipboard.writeText(text);
+    status(done, 'success');
+  } catch {
+    status(`Copy this by hand: ${text}`);
+  }
+}
+
+/** Runs one wallet action at a time and shows its error. */
+async function action(fn) {
+  if (busy) return;
+  busy = true;
+  render();
+  try {
+    await fn();
+  } catch (e) {
+    console.error(e);
+    status(e.shortMessage || e.message || String(e), 'error');
+  } finally {
+    busy = false;
+    render();
+  }
+}
+
+const nameOf = (address) => names.get(address) || short(address);
+const isOwner = () => Boolean(me && event && me === event.to);
+const checkins = () => store.get(`in:${event.id}`, {});
+const setCheckin = (hash, on = true) => {
+  const all = checkins();
+  if (on) all[hash] ??= Date.now(); else delete all[hash];
+  store.set(`in:${event.id}`, all);
+};
+
+// ---------- reading ----------
+
+let reading = null;
+function refresh() {
+  if (!event || demo) return Promise.resolve();
+  const wanted = event.id;
+  reading ??= guestList(event)
+    .then(async (r) => {
+      if (event.id !== wanted) return;
+      guests = r.list;
+      truncated = r.truncated;
+      $('door-fresh').textContent = `Guest list read at ${new Date().toLocaleTimeString()}. Scans keep working if the connection drops.`;
+      render();
+      names = await loadNames([event.to, ...guests.map((g) => g.from)]);
+      render();
+    })
+    .catch((e) => {
+      console.error(e);
+      const text = guests ? 'Could not refresh. Showing the last list that was read.' : 'Could not read the chain. Try again.';
+      $('ev-seats').textContent = text;
+      $('door-fresh').textContent = text;
+    })
+    .finally(() => { reading = null; });
+  return reading;
+}
+
+// ---------- rendering ----------
+
+function render() {
+  if (!event) return;
+  if (demo ? demo.role === 'door' : params.get('door')) return renderDoor();
+  const free = guests ? Math.max(0, event.cap - seatsTaken(guests)) : null;
+  const over = Date.now() / 1000 > event.start + 6 * 3600;
+  $('ev-to').textContent = names.get(event.to) ? `${names.get(event.to)} (${event.to})` : event.to;
+  if (free !== null) $('ev-seats').textContent = free ? `${free} of ${event.cap} places left` : 'Sold out';
+  if (truncated) $('ev-seats').textContent += ' (only recent payments were checked)';
+
+  const own = isOwner();
+  $('guest').classList.toggle('hidden', own);
+  $('organizer').classList.toggle('hidden', !own);
+  const have = myTickets().length > 0;
+  $('buy').disabled = !me || busy || over || !free;
+  $('buy').textContent = !me ? 'Open in Circles to RSVP'
+    : over ? 'This event is over'
+      : free === 0 ? 'Sold out'
+        : `${have ? 'Pay for one more person' : event.deposit ? 'Pay deposit' : 'Buy ticket'} · ${formatCrc(event.price)} CRC`;
+  $('buy').classList.toggle('secondary', have);
+  $('buy').classList.toggle('hidden', have && free === 0);
+  $('signup').classList.toggle('hidden', Boolean(me) || !isMiniappMode());
+  renderTickets();
+  if (own) renderGuests();
+}
+
+/** Secrets kept on this device that belong to a payment on chain or to one just sent. */
+function myTickets() {
+  const fromLink = new URLSearchParams(location.hash.slice(1)).get('t');
+  const saved = store.get(`tickets:${event.id}`, []);
+  if (isSecret(fromLink) && !saved.some((t) => t.secret === fromLink)) saved.push({ secret: fromLink, sent: 1 });
+  return saved
+    .map((t) => {
+      const hash = ticketHash(event.id, t.secret);
+      return { ...t, hash, guest: guests?.find((g) => g.hash === hash) };
+    })
+    .filter((t) => t.guest || t.sent);
+}
+
+let ticketKey = '';
+async function renderTickets() {
+  const list = myTickets();
+  const key = JSON.stringify([event.id, guests === null, list.map((t) => [t.hash, t.guest?.state])]);
+  if (key === ticketKey) return;
+  ticketKey = key;
+  const cards = await Promise.all(list.map(async (t) => {
+    const state = t.guest?.state;
+    const card = el('div', { className: 'ticket' });
+    if (state === 'valid') {
+      const qr = el('img', { className: 'qr', alt: 'Your ticket QR code' });
+      qr.src = await QRCode.toDataURL(ticketCode(event.id, t.secret), { width: 500, margin: 2 });
+      const save = el('button', { type: 'button', textContent: demo ? 'Next: show it at the door' : 'Copy ticket link' });
+      save.addEventListener('click', () => demo ? (setRole('door'), onScan(ticketCode(event.id, t.secret))) : copy(ticketLink(appUrl, event, t.secret), 'Ticket link copied. Send it to yourself: whoever has it can use the ticket.'));
+      card.append(el('b', { textContent: `Ticket ${ticketNo(t.hash)}` }), qr, el('p', { textContent: 'Show this at the door.' }),
+        el('p', { className: 'muted', textContent: demo ? 'Demo ticket. A real one is paid from your Circles wallet.' : 'Take a screenshot or copy the link now. The browser may clear this page.' }), save);
+    } else {
+      const text = {
+        over: 'You paid just after the last place went. If a place frees up, this becomes a ticket. Otherwise ask the organizer to return your CRC.',
+        returned: 'Your CRC was sent back.',
+        short: 'The payment is smaller than the price. Ask the organizer to return it.',
+        duplicate: 'This payment repeats another ticket. Ask the organizer to return it.',
+      }[state] ?? (guests ? 'Payment not found on chain yet. Do not pay again before you check your Circles balance.' : 'Checking your payment…');
+      card.append(el('b', { textContent: `Ticket ${ticketNo(t.hash)}` }), el('p', { textContent: text }));
+    }
+    return card;
+  }));
+  if (key === ticketKey) $('tickets').replaceChildren(...cards);
+}
+
+function guestRow(g, side) {
+  const who = g.tx
+    ? el('a', { href: `https://gnosisscan.io/tx/${g.tx}`, target: '_blank', rel: 'noreferrer', textContent: nameOf(g.from) })
+    : el('b', { textContent: nameOf(g.from) });
+  const note = { over: ' · waiting list', short: ' · paid too little', duplicate: ' · repeated ticket', returned: ' · CRC returned' }[g.state] ?? '';
+  return el('li', {}, el('div', { className: 'who' }, who, el('small', { textContent: `${ticketNo(g.hash)} · ${short(g.from)} · ${formatCrc(g.amount)} CRC${note}` })), side);
+}
+
+const justSent = (g) => Date.now() - (store.get(`back:${event.id}`, {})[g.hash + g.from] ?? 0) < RECENT;
+const nextReturns = () => nextBatch(guests ?? [], checkins(), justSent);
+
+function renderGuests() {
+  if (!guests) return;
+  const seen = checkins();
+  const inside = guests.filter((g) => g.state === 'valid' && seen[g.hash]).length;
+  $('summary').textContent = `${seatsTaken(guests)} paid · ${inside} checked in · ${guests.filter((g) => g.state === 'returned').length} returned`;
+  const batch = nextReturns();
+  $('return-all').classList.toggle('hidden', !event.deposit || batch.length < 2);
+  $('return-all').disabled = busy;
+  $('return-all').textContent = `Return ${batch.length} deposits at once · ${formatCrc(batch.reduce((n, g) => n + returnAmount(g), 0n))} CRC`;
+  $('guests').replaceChildren(...guests.map((g) => {
+    if (g.state === 'returned') return guestRow(g, '');
+    if (justSent(g)) return guestRow(g, el('span', { className: 'in', textContent: 'Return sent…' }));
+    const amount = returnAmount(g);
+    const button = el('button', { type: 'button', disabled: busy, textContent: `Return ${formatCrc(amount)} CRC` });
+    if (!(event.deposit && seen[g.hash])) button.className = 'secondary';
+    button.addEventListener('click', () => action(() => giveBack(g, amount)));
+    const row = guestRow(g, button);
+    if (seen[g.hash]) row.querySelector('small').append(el('span', { className: 'in', textContent: ' · ✓ was here' }));
+    return row;
+  }));
+  if (!guests.length) $('guests').replaceChildren(el('li', { className: 'muted', textContent: 'Nobody has paid yet. Share the event link.' }));
+}
+
+// ---------- wallet actions ----------
+
+async function pay(to, amount, note, onSent) {
+  status('Finding a trust path…');
+  const txs = await buildTransfer(me, to, amount, note);
+  status(`Confirm in your wallet: ${formatCrc(amount)} CRC to ${nameOf(to)} (${to}).`);
+  const hashes = await sendTransactions(txs);
+  onSent();
+  status('Waiting for confirmation…');
+  const receipt = await waitReceipt(hashes.at(-1));
+  // A smart-account bundle can succeed while our own call inside it reverted, so check the Hub event.
+  return streamedAmount(receipt, me, to) > 0n;
+}
+
+/** The indexer trails the chain by a few seconds. */
+async function refreshUntil(done) {
+  for (let i = 0; i < 6; i++) {
+    await refresh();
+    if (done()) return true;
+    await new Promise((r) => setTimeout(r, 2500));
+  }
+  return false;
+}
+
+async function buy() {
+  if (demo) {
+    const secret = newSecret();
+    demo.secrets.push(secret);
+    demo.list.push({ hash: ticketHash(event.id, secret), from: me, amount: event.price, time: Math.floor(Date.now() / 1000), tx: '', state: 'valid' });
+    store.set(`tickets:${event.id}`, [...store.get(`tickets:${event.id}`, []), { secret, sent: 1 }]);
+    return status('Demo payment done. In Circles, your wallet asks you to confirm the amount and the recipient first.', 'success');
+  }
+  await refresh();
+  if (!guests || seatsTaken(guests) >= event.cap) throw new Error(guests ? 'The last place was just taken. Nothing was paid.' : 'Could not check free places. Nothing was paid.');
+  const key = `tickets:${event.id}`;
+  const secret = newSecret();
+  const hash = ticketHash(event.id, secret);
+  const mark = (sent) => store.set(key, [...store.get(key, []).filter((t) => t.secret !== secret), { secret, sent }]);
+  // Saved before paying: the secret is the ticket.
+  const kept = mark(0);
+  let moved;
+  try {
+    moved = await pay(event.to, event.price, payNote(event.id, hash), () => { mark(Date.now()); renderTickets(); });
+  } catch (e) {
+    const text = e.shortMessage || e.message || String(e);
+    if (!/path/i.test(text)) throw e;
+    $('copy-ask').classList.remove('hidden');
+    throw new Error('No trust path to the organizer yet, or not enough CRC. Nothing was paid. Send the organizer the message below, then try again.');
+  }
+  if (!moved) { mark(0); ticketKey = ''; throw new Error('No CRC moved on chain. You were not charged.'); }
+  const found = await refreshUntil(() => guests?.some((g) => g.hash === hash));
+  if (!found) return status('Paid. Your ticket appears here once the payment is indexed.', 'success');
+  status(kept ? 'Paid. Save your ticket now.' : 'Paid. This browser blocks storage: copy the ticket link before you leave.', 'success');
+}
+
+function markReturn(guest, on) {
+  const key = `back:${event.id}`;
+  const all = store.get(key, {});
+  if (on) all[guest.hash + guest.from] = Date.now(); else delete all[guest.hash + guest.from];
+  store.set(key, all);
+}
+const isReturned = (guest) => guests.some((g) => g.hash === guest.hash && g.from === guest.from && g.state === 'returned');
+
+/** One wallet confirmation for up to ten checked-in guests. */
+async function giveBackAll() {
+  const batch = nextReturns();
+  if (demo) {
+    for (const g of batch) g.state = 'returned';
+    return status(`Demo: ${batch.length} deposits returned with one confirmation.`, 'success');
+  }
+  status('Finding trust paths and testing the batch…');
+  let plan;
+  try {
+    plan = await buildBatch(me, batch.map((g) => ({ to: g.from, amount: returnAmount(g), note: backNote(event.id, g.hash), guest: g })));
+  } catch (e) {
+    console.error(e);
+    throw new Error('Could not test the batch, so nothing was sent. Return the deposits one by one.');
+  }
+  if (!plan.items.length) throw new Error('No deposit can be returned this way right now. Nothing was sent. Try them one by one.');
+  const total = formatCrc(plan.items.reduce((n, i) => n + i.amount, 0n));
+  status(`Confirm in your wallet: ${total} CRC in total to ${plan.items.map((i) => `${nameOf(i.to)} (${formatCrc(i.amount)})`).join(', ')}.`);
+  const hashes = await sendTransactions(plan.txs);
+  for (const i of plan.items) markReturn(i.guest, true);
+  status('Waiting for confirmation…');
+  const receipts = await Promise.all(hashes.map(waitReceipt));
+  const done = plan.items.filter((i) => receipts.some((r) => streamedAmount(r, me, i.to) > 0n));
+  for (const i of plan.items) if (!done.includes(i)) markReturn(i.guest, false);
+  if (!done.length) throw new Error('No CRC moved on chain. Nothing was returned.');
+  await refreshUntil(() => done.every((i) => isReturned(i.guest)));
+  const left = batch.length - done.length;
+  status(`Returned ${done.length} deposits.${left ? ` ${left} did not fit in this batch. Press again, or return them one by one.` : ''}`, 'success');
+}
+
+async function giveBack(guest, amount) {
+  if (demo) {
+    guest.state = 'returned';
+    return status(`Demo: ${formatCrc(amount)} CRC returned to ${nameOf(guest.from)}.`, 'success');
+  }
+  const moved = await pay(guest.from, amount, backNote(event.id, guest.hash), () => markReturn(guest, true));
+  if (!moved) { markReturn(guest, false); throw new Error('No CRC moved on chain. Nothing was returned.'); }
+  await refreshUntil(() => isReturned(guest));
+  status(`Returned ${formatCrc(amount)} CRC to ${nameOf(guest.from)}.`, 'success');
+}
+
+// ---------- door ----------
+
+function renderDoor() {
+  const seen = checkins();
+  const valid = (guests ?? []).filter((g) => g.state === 'valid');
+  $('door-count').textContent = valid.filter((g) => seen[g.hash]).length;
+  $('door-total').textContent = guests ? `of ${valid.length} guests are here` : 'Reading the guest list…';
+  const q = $('search').value.trim().toLowerCase();
+  const hits = valid.filter((g) => !q || `${nameOf(g.from)} ${g.from} ${ticketNo(g.hash)}`.toLowerCase().includes(q));
+  $('door-guests').replaceChildren(...hits.map((g) => {
+    const button = el('button', { type: 'button', className: 'secondary', textContent: seen[g.hash] ? 'Undo' : 'Check in' });
+    button.addEventListener('click', () => { setCheckin(g.hash, !seen[g.hash]); renderDoor(); });
+    return guestRow(g, seen[g.hash] ? el('div', {}, el('span', { className: 'in', textContent: '✓ here ' }), button) : button);
+  }));
+}
+
+function verdict(r) {
+  $('verdict').className = `verdict ${r.ok ? 'yes' : 'no'}`;
+  $('verdict-main').textContent = r.ok ? '✓ Let them in' : '✕ Stop';
+  $('verdict-sub').textContent = `${r.guest ? `${nameOf(r.guest.from)} · ` : ''}${r.message}`;
+  if (navigator.vibrate) navigator.vibrate(r.ok ? 80 : [80, 60, 80]);
+}
+
+async function onScan(text) {
+  let r = checkTicket(text, event, guests ?? [], checkins());
+  if (r.code === 'not-paid' && !demo) {
+    // Maybe paid a moment ago: read the chain again before refusing.
+    $('verdict').className = 'verdict';
+    $('verdict-main').textContent = 'Checking…';
+    $('verdict-sub').textContent = '';
+    await refresh();
+    r = checkTicket(text, event, guests ?? [], checkins());
+    if (r.code === 'not-paid' && !guests) r.message = 'The guest list could not be read. Check your connection.';
+  }
+  if (r.ok) setCheckin(r.guest.hash);
+  verdict(r);
+  renderDoor();
+}
+
+$('scan').addEventListener('click', async () => {
+  if (stopScanner) {
+    stopScanner();
+    stopScanner = null;
+    $('video').classList.add('hidden');
+    $('scan').textContent = 'Scan tickets';
+    return;
+  }
+  try {
+    $('video').classList.remove('hidden');
+    stopScanner = await startScanner($('video'), onScan);
+    $('scan').textContent = 'Stop camera';
+    status('');
+  } catch (e) {
+    console.error(e);
+    $('video').classList.add('hidden');
+    status(isMiniappMode() ? 'Circles gives mini apps no camera. Open this door link in your browser, or check guests in from the list.' : 'No camera access. Allow it in the browser settings, or check guests in from the list.', 'error');
+  }
+});
+$('search').addEventListener('input', renderDoor);
+$('copy-checkins').addEventListener('click', () => copy(exportCheckins(event.id, checkins()), 'Check-in code copied.'));
+
+function bringCheckins(input) {
+  try {
+    if (!guests) throw new Error('Wait until the guest list is loaded.');
+    const hashes = importCheckins($(input).value, event, guests);
+    hashes.forEach((h) => setCheckin(h));
+    $(input).value = '';
+    status(`${hashes.length} check-ins added.`, 'success');
+    render();
+  } catch (e) {
+    status(e.message, 'error');
+  }
+}
+$('import-form').addEventListener('submit', (ev) => { ev.preventDefault(); bringCheckins('import'); });
+$('door-import-form').addEventListener('submit', (ev) => { ev.preventDefault(); bringCheckins('door-import'); });
+
+for (const b of document.querySelectorAll('[data-demo]')) {
+  b.addEventListener('click', () => {
+    const seen = checkins();
+    const i = b.dataset.demo === 'again' ? demo.list.findIndex((g) => seen[g.hash]) : demo.list.findIndex((g) => !seen[g.hash]);
+    if (b.dataset.demo === 'forged') return onScan(ticketCode(event.id, newSecret()));
+    if (i < 0) return status(b.dataset.demo === 'again' ? 'Scan a guest first.' : 'Every demo guest is already here.');
+    status('');
+    onScan(ticketCode(event.id, demo.secrets[i]));
+  });
+}
+
+// ---------- event page ----------
+
+$('buy').addEventListener('click', () => action(buy));
+$('return-all').addEventListener('click', () => action(giveBackAll));
+$('refresh').addEventListener('click', refresh);
+$('copy-link').addEventListener('click', () => copy(hostLink(appUrl, event), 'Event link copied.'));
+$('copy-door').addEventListener('click', () => copy(doorLink(appUrl, event), 'Door link copied.'));
+$('copy-ask').addEventListener('click', () => copy(
+  `Hi! I would like to join "${event.title}" but Circles finds no trust path from me to you. Please open the event, choose "A guest cannot pay?" and add my address: ${me}`,
+  'Message copied. Send it to the organizer.',
+));
+$('signup').addEventListener('click', () => action(async () => {
+  await requestCreateAccount();
+  status('Signed in.', 'success');
+}));
+$('trust-form').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  action(async () => {
+    const tx = trustTx(me, $('friend').value);
+    status('Confirm in your wallet…');
+    const hashes = await sendTransactions([tx]);
+    const receipt = await waitReceipt(hashes.at(-1));
+    if (receipt.status !== 'success') throw new Error('The trust transaction failed.');
+    status(`Trust sent for ${TRUST_DAYS} days. Your guest can try again.`, 'success');
+  });
+});
+
+function showEvent(e) {
+  $('ev-title').textContent = e.title;
+  $('ev-when').textContent = new Date(e.start * 1000).toLocaleString([], { dateStyle: 'full', timeStyle: 'short' });
+  $('ev-place').textContent = e.place;
+  $('ev-price').textContent = `${formatCrc(e.price)} CRC ${e.deposit ? 'deposit' : 'per ticket'}`;
+  $('ev-kind').textContent = e.deposit
+    ? 'The organizer says they will send the deposit back to guests who show up. The CRC goes straight to them, so this is a promise and not an escrow. Only pay people you trust.'
+    : 'The CRC goes straight to the organizer, who keeps it.';
+}
+
+async function open(e) {
+  event = e;
+  guests = null;
+  ticketKey = '';
+  $('home').classList.add('hidden');
+  if (params.get('door')) {
+    $('door').classList.remove('hidden');
+    $('door-title').textContent = e.title;
+    render();
+    await refresh();
+    setInterval(() => { if (!document.hidden) refresh(); }, 20_000);
+    return;
+  }
+  $('event').classList.remove('hidden');
+  showEvent(e);
+  const link = hostLink(appUrl, e);
+  $('link').value = link;
+  $('open-door').href = doorLink(appUrl, e);
+  $('qr').src = await QRCode.toDataURL(link, { width: 480, margin: 1 });
+  render();
+  refresh();
+}
+
+// ---------- home ----------
+
+const localInput = (d) => new Date(d - d.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+
+function home() {
+  $('home').classList.remove('hidden');
+  const inOneWeek = new Date(Date.now() + 7 * 86400_000);
+  inOneWeek.setHours(19, 0, 0, 0);
+  $('start').value = localInput(inOneWeek);
+  const mine = store.get('events', []).map((raw) => [raw, decodeEvent(raw)]).filter(([, e]) => e);
+  $('mine').classList.toggle('hidden', !mine.length);
+  $('mine-list').replaceChildren(...mine.map(([raw, e]) => el('li', {}, el('a', {
+    href: `?data=${encodeURIComponent(raw)}`, textContent: `${e.title} · ${new Date(e.start * 1000).toLocaleDateString()}`,
+  }))));
+}
+
+$('create-form').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  try {
+    if (!me) throw new Error('Open this app inside Circles, so it knows where the CRC should go. You can try the demo without a wallet.');
+    const e = makeEvent({
+      to: me, title: $('title').value, place: $('place').value, start: Math.floor(new Date($('start').value).getTime() / 1000),
+      price: $('price').value, cap: $('cap').value, deposit: document.querySelector('[name=kind]:checked').value === 'd',
+    });
+    store.set('events', [encodeEvent(e), ...store.get('events', [])].slice(0, 30));
+    status('Event created. Copy the link and keep it.', 'success');
+    open(e);
+  } catch (e) {
+    status(e.message, 'error');
+  }
+});
+
+// ---------- start ----------
+
+/** Demo only: look at the same event as guest, door helper or organizer. */
+function setRole(role) {
+  demo.role = role;
+  me = role === 'organizer' ? event.to : demo.guest;
+  status('');
+  for (const b of document.querySelectorAll('[data-role]')) b.setAttribute('aria-pressed', b.dataset.role === role);
+  $('door').classList.toggle('hidden', role !== 'door');
+  $('event').classList.toggle('hidden', role === 'door');
+  $('tickets').classList.toggle('hidden', role !== 'guest');
+  render();
+}
+for (const b of document.querySelectorAll('[data-role]')) b.addEventListener('click', () => setRole(b.dataset.role));
+
+onWalletChange((address) => {
+  if (demo) return;
+  me = address ? getAddress(address) : null;
+  $('badge').textContent = me ? short(me) : isMiniappMode() ? 'Not signed in' : params.get('door') ? 'Door' : 'Preview (no wallet)';
+  render();
+});
+
+function load(raw, decoded) {
+  const e = decodeEvent(raw, decoded);
+  if (e) return open(e);
+  home();
+  status('This event link is damaged. Ask for a new one.', 'error');
+}
+
+if (params.get('demo')) {
+  demo = makeDemo();
+  ({ event, list: guests, names } = demo);
+  for (const id of ['demo-note', 'demo-scans']) $(id).classList.remove('hidden');
+  for (const node of [$('scan'), $('refresh'), ...document.querySelectorAll('.real')]) node.classList.add('hidden');
+  $('door-title').textContent = event.title;
+  $('badge').textContent = 'Demo';
+  showEvent(event);
+  setRole('guest');
+} else if (params.get('data')) {
+  load(params.get('data'), false);
+} else {
+  home();
+}
+onAppData((data) => { if (!event) load(data, true); });

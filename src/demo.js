@@ -1,0 +1,20 @@
+// Invented event and guests for ?demo=1, so anyone can try all three sides without a wallet. Never touches the network.
+import { makeEvent, newSecret, ticketHash } from './core.js';
+
+export function makeDemo() {
+  const now = Math.floor(Date.now() / 1000);
+  const event = makeEvent({ to: '0x00000000000000000000000000000000000000d0', title: 'Community dinner', place: 'Invented place', start: now + 3600, price: '5', cap: 8, deposit: true });
+  const people = ['Ada', 'Bruno', 'Chidi', 'Dilan', 'Eva'];
+  const names = new Map();
+  const secrets = [];
+  const list = people.map((name, i) => {
+    const from = `0x${String(i + 1).padStart(40, '0')}`;
+    names.set(from, `${name} (invented)`);
+    secrets.push(newSecret());
+    return { hash: ticketHash(event.id, secrets[i]), from, amount: event.price, time: now - 86400 * (6 - i), tx: '', state: 'valid' };
+  });
+  const guest = `0x${'9'.padStart(40, '0')}`;
+  names.set(guest, 'You (demo guest)');
+  names.set(event.to, 'Olga (invented)');
+  return { event, list, names, secrets, guest, role: 'guest' };
+}
