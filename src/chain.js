@@ -2,9 +2,9 @@
 import { CirclesRpc } from '@aboutcircles/sdk-rpc';
 import { TransferBuilder } from '@aboutcircles/sdk-transfers';
 import { circlesConfig, encodeCrcV2TransferData } from '@aboutcircles/sdk-utils';
-import { createPublicClient, http, hexToBytes, getAddress } from 'viem';
+import { createPublicClient, http, hexToBytes, getAddress, parseAbi } from 'viem';
 import { gnosis } from 'viem/chains';
-import { buildGuestList, pickBatch, streamedAmount } from './core.js';
+import { HUB, buildGuestList, pickBatch, streamedAmount } from './core.js';
 
 let clients;
 function net() {
@@ -52,6 +52,17 @@ export async function buildBatch(from, items) {
   const plans = items.map((item, i) => ({ item, txs: found[i].value })).filter((p) => p.txs);
   const kept = await pickBatch(from, plans, (txs) => simulateCalls(from, txs));
   return { txs: kept.flatMap((p) => p.txs), items: kept.map((p) => p.item) };
+}
+
+/** Unix time until which `truster` accepts the CRC of `trustee`; 0 if never trusted. */
+export async function trustExpiry(truster, trustee) {
+  const [, expiry] = await net().evm.readContract({
+    address: HUB,
+    abi: parseAbi(['function trustMarkers(address, address) view returns (address previous, uint96 expiry)']),
+    functionName: 'trustMarkers',
+    args: [getAddress(truster), getAddress(trustee)],
+  });
+  return expiry;
 }
 
 export const waitReceipt = (hash) => net().evm.waitForTransactionReceipt({ hash, timeout: 90_000 });

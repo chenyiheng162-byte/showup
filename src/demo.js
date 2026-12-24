@@ -1,5 +1,5 @@
 // Invented event and guests for ?demo=1, so anyone can try all three sides without a wallet. Never touches the network.
-import { makeEvent, newSecret, ticketHash } from './core.js';
+import { makeEvent, newSecret, ticketCode, ticketHash } from './core.js';
 
 export function makeDemo() {
   const now = Math.floor(Date.now() / 1000);
@@ -19,5 +19,7 @@ export function makeDemo() {
   const guest = `0x${'9'.padStart(40, '0')}`;
   names.set(guest, 'You (demo guest)');
   names.set(event.to, 'Olga (invented)');
-  return { event, list, names, secrets, guest, role: 'guest' };
+  // Two guests are already inside, so the batch return shows up however the visitor gets to the organizer view.
+  const arrived = Object.fromEntries([0, 1].map((i) => [list[i].hash, Date.now() - (9 - i * 4) * 60_000]));
+  return { event, list, names, secrets, guest, arrived, last: ticketCode(event.id, secrets[1]), role: 'guest' };
 }

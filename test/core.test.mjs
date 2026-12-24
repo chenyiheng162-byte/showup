@@ -149,6 +149,32 @@ test('trust call is limited to 30 days and refuses bad addresses', () => {
   assert.throws(() => c.trustTx(ORG, '0x12'));
 });
 
+test('the trust button leaves a longer trust alone', () => {
+  const now = 1_800_000_000;
+  const day = 86400;
+  const until = (d) => BigInt(now + d * day);
+  assert.equal(c.trustIsLonger(0n, now), false, 'never trusted');
+  assert.equal(c.trustIsLonger(until(-5), now), false, 'expired');
+  assert.equal(c.trustIsLonger(until(10), now), false, 'ends sooner, so it may be extended');
+  assert.equal(c.trustIsLonger(until(c.TRUST_DAYS), now), true, 'the same trust again would add nothing');
+  assert.equal(c.trustIsLonger(until(31), now), true);
+  assert.equal(c.trustIsLonger(2n ** 96n - 1n, now), true, 'open-ended');
+  assert.equal(c.trustEnd(2n ** 96n - 1n), 'with no end date');
+  assert.match(c.trustEnd(BigInt(now)), /^until .*2027/);
+});
+
+test('a trust counts as set only when the Hub says so for this pair', () => {
+  const trust = parseAbi(['event Trust(address indexed truster, address indexed trustee, uint256 expiryTime)']);
+  const log = (truster, trustee, address = c.HUB) => ({ address, topics: encodeEventTopics({ abi: trust, args: { truster, trustee } }), data: encodeAbiParameters([{ type: 'uint256' }], [2_000_000_000n]) });
+  const receipt = (logs, status = 'success') => ({ status, logs });
+  assert.equal(c.trustSet(receipt([log(ORG, A)]), ORG.toLowerCase(), A), 2_000_000_000n);
+  assert.equal(c.trustSet(receipt([]), ORG, A), 0n);
+  assert.equal(c.trustSet(receipt([log(ORG, B)]), ORG, A), 0n);
+  assert.equal(c.trustSet(receipt([log(A, ORG)]), ORG, A), 0n);
+  assert.equal(c.trustSet(receipt([log(ORG, A, B)]), ORG, A), 0n);
+  assert.equal(c.trustSet(receipt([log(ORG, A)], 'reverted'), ORG, A), 0n);
+});
+
 test('batch return: only checked-in guests, one per address, at most ten', () => {
   const g = (hash, from, state = 'valid') => ({ hash, from, state });
   const list = [g('a', A), g('b', A), g('c', B), g('d', ORG, 'returned'), g('e', ORG)];

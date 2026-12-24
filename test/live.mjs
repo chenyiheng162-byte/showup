@@ -4,7 +4,7 @@ import { createPublicClient, http, parseAbiItem } from 'viem';
 import { gnosis } from 'viem/chains';
 import { CirclesRpc } from '@aboutcircles/sdk-rpc';
 import { HUB, annotationText, streamedAmount } from '../src/core.js';
-import { buildTransfer, buildBatch, simulateCalls } from '../src/chain.js';
+import { buildTransfer, buildBatch, dryRun, simulateCalls } from '../src/chain.js';
 
 const NOTE = 'showup:feedfacecafebeef:feedfacecafebeeffeedfacecafebeef';
 const client = createPublicClient({ chain: gnosis, transport: http('https://rpc.aboutcircles.com/') });
@@ -37,21 +37,21 @@ for (const to of [...new Set(logs.map((l) => l.args.to).reverse())].slice(0, 120
 console.log('annotated rows checked:', checked);
 console.log('annotation<->event matches:', matched);
 
-// 2) build a real payment for an existing payer/payee pair and simulate it with eth_call
+// 2) build a real payment for an existing payer/payee pair and run all its calls on a copy of the chain state
 let simulated = 0;
-for (const l of logs.slice(-80).reverse()) {
-  const { from, to } = l.args;
-  if (from === to) continue;
+// One log per payer/payee pair, newest first: accounts paying themselves can fill the last hundred events.
+const pairs = new Map(logs.filter((l) => l.args.from !== l.args.to).map((l) => [`${l.args.from}>${l.args.to}`, l.args]));
+for (const { from, to } of [...pairs.values()].reverse().slice(0, 40)) {
   try {
     const txs = await buildTransfer(from, to, 10n ** 16n, NOTE);
-    const main = txs.findLast((t) => t.to.toLowerCase() === HUB.toLowerCase());
-    assert.ok(main);
-    if (txs.length !== 1) continue; // needs approve/unwrap first; a lone eth_call cannot replay the batch
-    await client.call({ account: from, to: main.to, data: main.data });
-    console.log('simulated payment OK, calldata bytes', (main.data.length - 2) / 2, 'contains note:', main.data.includes(Buffer.from(NOTE).toString('hex')));
+    assert.ok(txs.some((t) => t.data.includes(Buffer.from(NOTE).toString('hex'))), 'the note travels with the payment');
+    const arrives = await dryRun(from, to, txs);
+    if (arrives !== 10n ** 16n) { console.log('pair skipped: the dry run says', String(arrives), 'would arrive'); continue; }
+    console.log('simulated payment OK in', txs.length, 'call(s)');
     simulated++;
     break;
   } catch (e) {
+    if (e instanceof assert.AssertionError) throw e;
     console.log('pair skipped:', (e.shortMessage || e.message).split('\n')[0].slice(0, 120));
   }
 }

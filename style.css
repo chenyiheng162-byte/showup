@@ -17,6 +17,12 @@ button.secondary { background:#eee6e0; color:var(--ink); }
 img#qr { display:block; margin:12px auto; }
 .status { padding:12px; border-radius:12px; background:#eef; }
 #status { position:sticky; bottom:12px; box-shadow:0 4px 16px #0003; overflow-wrap:anywhere; }
+#return-all { scroll-margin-bottom:16px; }
+/* Next to a ticket, messages take their own space: a floating bar would cover the QR code. */
+#event #status { position:static; margin:0 0 14px; box-shadow:none; }
+.terms { font-size:.85rem; border-left:3px solid var(--accent); padding-left:12px; margin:12px 0; }
+.terms ul { list-style:disc; padding-left:18px; margin:4px 0; }
+.terms li { margin:4px 0; }
 .status.error { background:#fde8e8; }
 .status.success { background:#e6f6ea; }
 .hidden { display:none !important; }

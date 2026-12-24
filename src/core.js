@@ -244,6 +244,7 @@ export function importCheckins(text, event, list) {
 // ---------- trust ----------
 
 const trustAbi = parseAbi(['function trust(address _trustReceiver, uint96 _expiry)']);
+const trustEvent = parseAbi(['event Trust(address indexed truster, address indexed trustee, uint256 expiryTime)']);
 
 /** Hub.trust call that lets `friend` pay `me` with their own CRC for TRUST_DAYS. Throws on bad input. */
 export function trustTx(me, friend, nowSeconds = Math.floor(Date.now() / 1000)) {
@@ -251,4 +252,23 @@ export function trustTx(me, friend, nowSeconds = Math.floor(Date.now() / 1000)) 
   if (!isAddress(to) || /^0x0{40}$/.test(to)) throw new Error('Paste the full 0x address of your guest.');
   if (same(to, String(me))) throw new Error('That is your own address.');
   return { to: HUB, value: '0x0', data: encodeFunctionData({ abi: trustAbi, functionName: 'trust', args: [getAddress(to), BigInt(nowSeconds + TRUST_DAYS * 86400)] }) };
+}
+
+/** The Hub replaces the old expiry. True if a new TRUST_DAYS trust would cut this one short, or add less than a day. */
+export const trustIsLonger = (expiry, nowSeconds = Math.floor(Date.now() / 1000)) => BigInt(expiry) > BigInt(nowSeconds + (TRUST_DAYS - 1) * 86400);
+
+/** "until <date>", or "with no end date" for the far-future expiry that wallets use for open-ended trust. */
+export const trustEnd = (expiry) => (BigInt(expiry) > 4_102_444_800n ? 'with no end date' : `until ${new Date(Number(expiry) * 1000).toLocaleDateString([], { dateStyle: 'medium' })}`);
+
+/** Expiry that this receipt set for `me` trusting `friend`, read from the Hub event. 0 if the call had no effect. */
+export function trustSet(receipt, me, friend) {
+  let expiry = 0n;
+  if (receipt?.status !== 'success') return expiry;
+  for (const log of receipt.logs) {
+    if (!same(log.address, HUB)) continue;
+    let ev;
+    try { ev = decodeEventLog({ abi: trustEvent, data: log.data, topics: log.topics }); } catch { continue; }
+    if (same(ev.args.truster, me) && same(ev.args.trustee, friend)) expiry = ev.args.expiryTime;
+  }
+  return expiry;
 }

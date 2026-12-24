@@ -8,27 +8,40 @@ import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, extname } from 'node:path';
-import { createPublicClient, http, parseAbi, parseAbiItem, encodeAbiParameters, encodeEventTopics, getAddress, parseUnits } from 'viem';
+import { createPublicClient, http, parseAbi, parseAbiItem, decodeFunctionData, encodeAbiParameters, encodeEventTopics, getAddress, parseUnits, toFunctionSelector } from 'viem';
 import { gnosis } from 'viem/chains';
 import { encodeCrcV2TransferData } from '@aboutcircles/sdk-utils';
-import { HUB, makeEvent, encodeEvent, exportCheckins, payNote } from '../src/core.js';
-import { buildTransfer, buildBatch, dryRun } from '../src/chain.js';
+import { HUB, TRUST_DAYS, makeEvent, encodeEvent, exportCheckins, payNote, trustIsLonger } from '../src/core.js';
+import { buildTransfer, buildBatch, dryRun, trustExpiry } from '../src/chain.js';
 
 const dist = new URL('../dist/', import.meta.url).pathname;
 const types = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.svg': 'image/svg+xml' };
 const chain = { rows: [], receipts: {} }; // simulated part of the chain
 let sent = [];
 let approve = false;
+const TRUST_CALL = toFunctionSelector('trust(address,uint96)');
 let pair; // live accounts used only to ask for real trust paths
 const abi = parseAbi(['event StreamCompleted(address indexed operator, address indexed from, address indexed to, uint256[] ids, uint256[] amounts)']);
+const trustEvent = parseAbi(['event Trust(address indexed truster, address indexed trustee, uint256 expiryTime)']);
 
 function simulate({ from, to, amount, note }) {
-  const n = chain.rows.length + 1;
+  const n = Object.keys(chain.receipts).length + 1;
   const hash = `0x${n.toString(16).padStart(64, '0')}`;
   chain.rows.unshift({ blockNumber: 1000 + n, transactionIndex: 0, logIndex: -1, timestamp: Math.floor(Date.now() / 1000), transactionHash: hash, from: from.toLowerCase(), to: to.toLowerCase(), data: encodeCrcV2TransferData([note], 1) });
   const zero = `0x${'0'.repeat(64)}`;
   chain.receipts[hash] = { transactionHash: hash, status: '0x1', blockNumber: '0x1', blockHash: zero, transactionIndex: '0x0', from, to: HUB, cumulativeGasUsed: '0x1', gasUsed: '0x1', effectiveGasPrice: '0x1', contractAddress: null, type: '0x2', logsBloom: `0x${'0'.repeat(512)}`,
     logs: [{ address: HUB, topics: encodeEventTopics({ abi, eventName: 'StreamCompleted', args: { operator: from, from, to } }), data: encodeAbiParameters([{ type: 'uint256[]' }, { type: 'uint256[]' }], [[1n], [amount]]), blockNumber: '0x1', blockHash: zero, transactionHash: hash, transactionIndex: '0x0', logIndex: '0x0', removed: false }] };
+  return hash;
+}
+
+/** The receipt of an approved Hub.trust call, with the expiry taken from the calldata the app built. */
+function simulateTrust(from, data) {
+  const { args: [trustee, expiry] } = decodeFunctionData({ abi: parseAbi(['function trust(address, uint96)']), data });
+  const hash = simulate({ from, to: trustee, amount: 0n, note: 'trust' });
+  chain.rows.shift(); // a trust is not a transfer
+  Object.assign(chain.receipts[hash].logs[0], {
+    topics: encodeEventTopics({ abi: trustEvent, args: { truster: from, trustee } }), data: encodeAbiParameters([{ type: 'uint256' }], [expiry]),
+  });
   return hash;
 }
 
@@ -55,6 +68,7 @@ const server = createServer(async (req, res) => {
     const { from, to, transactions } = JSON.parse(body);
     sent.push(transactions);
     if (!approve) return json({ hash: null });
+    if (transactions[0].data.startsWith(TRUST_CALL)) return json({ hash: simulateTrust(from, transactions[0].data) });
     const hex = transactions.map((t) => t.data).join('');
     const note = Buffer.from(/(73686f77(?:7570|6261636b)3a(?:[0-9a-f]{2}){49})/.exec(hex)[1], 'hex').toString();
     const all = [...hex.matchAll(/(73686f776261636b3a(?:[0-9a-f]{2}){49})/g)].map((m) => Buffer.from(m[1], 'hex').toString());
@@ -145,6 +159,14 @@ for (const from of [pair.org, pair.guest, ...people].slice(0, 14)) {
   if (plan.items.length > 1) { trio = { org: getAddress(from), guests: plan.items.slice(0, 2).map((i) => getAddress(i.to)) }; break; }
 }
 assert.ok(trio, 'no live account that can pay two others');
+// A real trust on chain that runs longer than the 30 days the button would set.
+let longTrust;
+for (let end = head; !longTrust && head - end < 100_000n; end -= 5000n) {
+  for (const { args: { truster, trustee } } of await client.getLogs({ address: HUB, fromBlock: end - 4999n, toBlock: end, event: trustEvent[0] })) {
+    if (truster !== trustee && trustIsLonger(await trustExpiry(truster, trustee))) { longTrust = { truster: getAddress(truster), trustee: getAddress(trustee) }; break; }
+  }
+}
+assert.ok(longTrust, 'no live long trust');
 
 const profile = mkdtempSync(join(tmpdir(), 'showup-'));
 const chrome = spawn(process.env.CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
@@ -195,12 +217,24 @@ try {
     writeFileSync(new URL(`../screenshots/${name}.png`, import.meta.url), Buffer.from((await cdp('Page.captureScreenshot')).result.data, 'base64'));
   };
 
+  /** These parts (a QR code and the button under it) are on screen, and no message lies on top of them. */
+  const clear = async (label, parts = ['.ticket .qr', '.ticket button']) => {
+    await new Promise((r) => setTimeout(r, 300));
+    assert.deepEqual(await app(`return ${JSON.stringify(parts)}.flatMap((q) => {
+      const e = d.querySelector(q), b = e.getBoundingClientRect();
+      if (b.top < 0 || b.bottom > w.innerHeight) return [q + ' is off screen: ' + Math.round(b.top) + '..' + Math.round(b.bottom)];
+      return [0.05, 0.5, 0.95].filter((f) => d.elementFromPoint(b.left + b.width / 2, b.top + b.height * f) !== e).map((f) => q + ' is covered at ' + f);
+    })`), [], label);
+  };
+
   // 1. organizer creates an event
   await host({ me: pair.org, other: pair.guest });
   await until(`return $('badge').textContent.startsWith('0x')`, 'wallet');
   await shot('home');
   await app(`$('title').value = 'Community dinner'; $('place').value = 'Kitchen, 2nd floor'; $('price').value = '0.05'; $('cap').value = '1'; $('create-form').requestSubmit();`);
   await until(`return $('ev-seats').textContent === '1 of 1 places left' && !$('organizer').classList.contains('hidden')`, 'event created');
+  await until(`return $('qr').naturalWidth > 0`, 'invite QR code');
+  await clear('invite after creating an event', ['#qr', '#copy-link']);
   const inner = new URL(new URL(await app(`return $('link').value`)).searchParams.get('url'));
   const query = inner.search;
   const door = new URL(await app(`return $('open-door').href`));
@@ -210,6 +244,9 @@ try {
   await host({ me: pair.guest, other: pair.org, query });
   await until(`return $('buy').textContent === 'Pay deposit · 0.05 CRC' && !$('buy').disabled`, 'guest view');
   await until(`return $('ev-to').textContent.startsWith('Olga')`, 'profile name');
+  const terms = await app(`return $('deposit-terms').innerText`);
+  for (const part of ['If you come:', 'no fixed date', 'If you do not come or cancel:', 'may keep it', 'slightly smaller', 'about 0.0', 'not into an escrow']) assert.ok(terms.includes(part), `before paying the page must say: ${part}`);
+  assert.ok(await app(`return $('deposit-terms').compareDocumentPosition($('buy')) & 4`), 'the terms stand above the pay button');
   await shot('rsvp');
   await app(`$('buy').click()`);
   await until(`return $('status').textContent.includes('mock host: rejected')`, 'rejection');
@@ -219,6 +256,7 @@ try {
   approve = PRICE;
   await app(`$('buy').click()`);
   await until(`return d.querySelector('.ticket .qr')?.naturalWidth > 0 && $('status').textContent.startsWith('Paid')`, 'ticket');
+  await clear('real ticket');
   assert.ok(await app(`return $('buy').classList.contains('hidden')`), 'a guest with a ticket sees no sold-out button');
   await app(`w.navigator.clipboard.writeText = async (t) => { w.copied = t; }; d.querySelector('.ticket button').click();`);
   await until(`return w.copied`, 'ticket link');
@@ -273,14 +311,34 @@ try {
   trio.guests.forEach((g, i) => simulate({ from: g, to: trio.org, amount: PRICE, note: payNote(party.id, hashes[i]) }));
   await host({ me: trio.org, other: trio.guests[0], query: `?data=${encodeURIComponent(encodeEvent(party))}` });
   await until(`return $('summary').textContent.startsWith('2 paid')`, 'two guests');
-  assert.ok(await app(`return $('return-all').classList.contains('hidden')`), 'no batch button before check-in');
+  assert.ok(await app(`return $('return-all').classList.contains('hidden') && !$('batch-hint').classList.contains('hidden')`), 'no batch button before check-in, but a line that says when it comes');
   await app(`$('import').value = ${JSON.stringify(exportCheckins(party.id, Object.fromEntries(hashes.map((h) => [h, 1]))))}; $('import-form').requestSubmit();`);
   await until(`return $('return-all').textContent.startsWith('Return 2 deposits at once')`, 'batch button');
+  assert.ok(await app(`return $('batch-hint').classList.contains('hidden')`));
   const before = sent.length;
   await app(`$('return-all').click()`);
   await until(`return $('summary').textContent === '2 paid · 2 checked in · 2 returned' && $('status').textContent === 'Returned 2 deposits.'`, 'batch return');
   assert.equal(sent.length, before + 1);
   console.log('ok two deposits go back in one confirmation,', sent.at(-1).length, 'calls');
+
+  // 5c. the trust button never shortens a trust that already runs longer; both checks read the real Hub
+  const calls = sent.length;
+  const allow = (friend) => app(`$('friend').value = '${friend}'; $('trust-form').requestSubmit();`);
+  const own = makeEvent({ to: longTrust.truster, title: 'Trust', place: '', start: Math.floor(Date.now() / 1000) + 3600, price: '0.05', cap: 5, deposit: true });
+  await host({ me: longTrust.truster, other: longTrust.trustee, query: `?data=${encodeURIComponent(encodeEvent(own))}` });
+  await until(`return !$('organizer').classList.contains('hidden')`, 'organizer of the trust test');
+  await allow(longTrust.trustee);
+  await until(`return $('status').textContent.startsWith('You already trust this address') && $('status').textContent.includes('nothing was sent')`, 'long trust left alone');
+  assert.equal(sent.length, calls, 'the wallet was not asked');
+  await allow('0x000000000000000000000000000000000000bEEF');
+  await until(`return $('status').textContent === 'Trust confirmed for ${TRUST_DAYS} days. Your guest can try again.'`, 'new trust');
+  assert.equal(sent.length, calls + 1);
+  assert.equal(sent.at(-1).length, 1);
+  assert.equal(sent.at(-1)[0].to, HUB);
+  approve = false;
+  await allow('0x000000000000000000000000000000000000bEEF');
+  await until(`return $('status').textContent.includes('mock host: rejected')`, 'rejected trust');
+  console.log('ok a longer trust on chain is left alone, a new one is one Hub call');
 
   // 6. no trust path, signed out, damaged link, demo
   approve = false;
@@ -324,31 +382,50 @@ try {
   await film(4, '1. A guest opens the event');
   await app(`$('buy').click()`);
   await until(`return d.querySelector('.ticket .qr')?.naturalWidth > 0`, 'demo ticket');
-  await app(`$('status').classList.add('hidden'); d.querySelector('.ticket').scrollIntoView({ block: 'center' });`);
+  assert.equal(await app(`return $('status').textContent`), 'Ticket ready. Next, show it at the door.');
+  for (const [width, height] of [[375, 812], [1280, 800], [420, 900]]) {
+    await cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 2, mobile: false });
+    await go(`${base}/?demo=1`);
+    await until(`return $('buy').textContent === 'Pay deposit · 5 CRC' && !$('buy').disabled`, 'demo guest again');
+    await app(`$('buy').click()`);
+    await until(`return d.querySelector('.ticket .qr')?.naturalWidth > 0`, 'demo ticket again');
+    await clear(`demo ticket at ${width} px`);
+  }
+  await app(`d.body.style.paddingBottom = '80px'; w.scrollBy(0, 80)`); // room for the caption
   await film(4, 'The deposit becomes a QR ticket');
   await app(`d.querySelector('.ticket button').click()`);
   await until(`return $('door-total').textContent === 'of 6 guests are here' && $('verdict-sub').textContent.startsWith('You (demo guest)')`, 'demo ticket scanned');
-  await app(`w.scrollTo(0, 0)`);
+  assert.equal(await app(`return w.scrollY`), 0, 'a new role starts at the top');
+  assert.equal(await app(`return $('door-count').textContent`), '3', 'two invented guests came before you');
   await film(4, '2. At the door: the ticket gets in');
 
   await app(`d.querySelector('[data-demo=forged]').click()`);
   await until(`return $('verdict-sub').textContent.includes('No payment found')`, 'demo forged');
   await film(3, 'A forged ticket is refused');
   await app(`d.querySelector('[data-demo=ok]').click()`);
-  await until(`return $('door-count').textContent === '2'`, 'demo ok');
+  await until(`return $('door-count').textContent === '4'`, 'demo ok');
   await shot('demo');
   await app(`d.querySelector('[data-demo=again]').click()`);
   await until(`return $('verdict-sub').textContent.includes('Already checked in')`, 'demo again');
   await film(3, 'The same ticket does not work twice');
-  await app(`d.querySelector('[data-role=organizer]').click()`);
-  await until(`return $('return-all').textContent.startsWith('Return 2 deposits at once')`, 'demo organizer');
+  await app(`$('demo-to-organizer').click()`);
+  await until(`return $('return-all').textContent.startsWith('Return 4 deposits at once')`, 'demo organizer');
   assert.ok(await app(`return !$('link').offsetParent && !$('open-door').offsetParent`), 'demo must not offer a real event link');
   await shot('demo-organizer');
   await app(`$('guests').closest('.card').scrollIntoView({ block: 'center' })`);
   await film(4, '3. The organizer sees who came');
   await app(`$('return-all').click()`);
-  await until(`return $('summary').textContent === '6 paid · 2 checked in · 2 returned'`, 'demo returns');
+  await until(`return $('summary').textContent === '6 paid · 4 checked in · 4 returned'`, 'demo returns');
+  await app(`$('status').classList.add('hidden')`);
   await film(4, 'Deposits go back in one confirmation');
+  // Someone who only taps 1, 2, 3 still meets the batch return.
+  for (const [width, height] of [[360, 640], [375, 667], [1280, 720], [420, 900]]) {
+    await cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 2, mobile: false });
+    await go(`${base}/?demo=1`);
+    await app(`for (const r of ['door', 'organizer']) d.querySelector('[data-role=' + r + ']').click()`);
+    await until(`return $('return-all').offsetParent && $('return-all').textContent.startsWith('Return 2 deposits at once')`, 'batch return after 1, 2, 3');
+    await clear(`batch return at ${width}x${height}`, ['#return-all']);
+  }
   if (process.env.FRAMES) writeFileSync(process.env.FRAMES, JSON.stringify(frames));
   console.log('ok no-path help, signed-out view, damaged link and demo');
 

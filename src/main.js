@@ -3,9 +3,9 @@ import QRCode from 'qrcode';
 import { getAddress } from 'viem';
 import {
   makeEvent, decodeEvent, encodeEvent, formatCrc, hostLink, doorLink, ticketLink, newSecret, isSecret, ticketHash, payNote, backNote, ticketCode,
-  streamedAmount, seatsTaken, returnAmount, checkTicket, exportCheckins, importCheckins, trustTx, TRUST_DAYS, nextBatch,
+  streamedAmount, seatsTaken, returnAmount, checkTicket, exportCheckins, importCheckins, trustTx, trustSet, trustIsLonger, trustEnd, TRUST_DAYS, nextBatch,
 } from './core.js';
-import { buildTransfer, buildBatch, dryRun, guestList, loadNames, waitReceipt } from './chain.js';
+import { buildTransfer, buildBatch, dryRun, guestList, loadNames, trustExpiry, waitReceipt } from './chain.js';
 import { makeDemo } from './demo.js';
 import { startScanner } from './door.js';
 
@@ -24,6 +24,7 @@ let names = new Map();
 let busy = false;
 let demo = null;
 let stopScanner = null;
+let showTicket = false; // scroll to the ticket once it is drawn
 
 // ---------- small helpers ----------
 
@@ -61,6 +62,14 @@ async function copy(text, done) {
   }
 }
 
+/** Once a ticket is on screen, messages go above it. Everywhere else they float at the bottom. */
+function placeStatus() {
+  const above = !isDoor() && !isOwner() && $('tickets').querySelector('.qr');
+  if (above) {
+    if ($('tickets').previousElementSibling !== $('status')) $('tickets').before($('status'));
+  } else if ($('status').parentElement !== document.querySelector('main')) document.querySelector('main').append($('status'));
+}
+
 /** Runs one wallet action at a time and shows its error. */
 async function action(fn) {
   if (busy) return;
@@ -78,6 +87,7 @@ async function action(fn) {
 }
 
 const nameOf = (address) => names.get(address) || short(address);
+const isDoor = () => (demo ? demo.role === 'door' : Boolean(params.get('door')));
 const isOwner = () => Boolean(me && event && me === event.to);
 const checkins = () => store.get(`in:${event.id}`, {});
 const setCheckin = (hash, on = true) => {
@@ -116,7 +126,8 @@ function refresh() {
 
 function render() {
   if (!event) return;
-  if (demo ? demo.role === 'door' : params.get('door')) return renderDoor();
+  placeStatus();
+  if (isDoor()) return renderDoor();
   const free = guests ? Math.max(0, event.cap - seatsTaken(guests)) : null;
   const over = Date.now() / 1000 > event.start + 6 * 3600;
   $('ev-to').textContent = names.get(event.to) ? `${names.get(event.to)} (${event.to})` : event.to;
@@ -126,6 +137,9 @@ function render() {
   const own = isOwner();
   $('guest').classList.toggle('hidden', own);
   $('organizer').classList.toggle('hidden', !own);
+  $('deposit-terms').classList.toggle('hidden', !event.deposit || own);
+  $('ev-kind').textContent = !event.deposit ? 'The CRC goes straight to the organizer, who keeps it.'
+    : own ? 'Before paying, guests read that you say you will send the deposit back if they come, and that you may keep it if they do not.' : '';
   const have = myTickets().length > 0;
   const closed = over ? 'This event is over' : free === 0 ? 'Sold out' : '';
   // A plain browser tab has no wallet: a link into Circles, not a button that cannot be pressed.
@@ -182,7 +196,13 @@ async function renderTickets() {
     }
     return card;
   }));
-  if (key === ticketKey) $('tickets').replaceChildren(...cards);
+  if (key !== ticketKey) return;
+  $('tickets').replaceChildren(...cards);
+  placeStatus();
+  if (showTicket && $('tickets').querySelector('.qr')) {
+    showTicket = false;
+    (cards.length > 1 ? cards.at(-1) : $('status')).scrollIntoView({ block: 'start' });
+  }
 }
 
 function guestRow(g, side) {
@@ -209,6 +229,7 @@ function renderGuests() {
   const batch = nextReturns();
   $('fade').classList.toggle('hidden', !event.deposit || !guests.some((g) => g.state !== 'returned' && returnAmount(g) < g.amount));
   $('return-all').classList.toggle('hidden', !event.deposit || batch.length < 2);
+  $('batch-hint').classList.toggle('hidden', !event.deposit || batch.length > 1 || guests.some((g) => g.state === 'returned') || !guests.some((g) => g.state === 'valid'));
   $('return-all').disabled = busy;
   $('return-all').textContent = `Return ${batch.length} deposits at once · ${formatCrc(batch.reduce((n, g) => n + returnAmount(g), 0n))} CRC`;
   $('guests').replaceChildren(...guests.map((g) => {
@@ -255,7 +276,8 @@ async function buy() {
     demo.secrets.push(secret);
     demo.list.push({ hash: ticketHash(event.id, secret), from: me, amount: event.price, time: Math.floor(Date.now() / 1000), tx: '', state: 'valid', seat: true });
     store.set(`tickets:${event.id}`, [...store.get(`tickets:${event.id}`, []), { secret, sent: 1 }]);
-    return status('Demo payment done. In Circles, your wallet asks you to confirm the amount and the recipient first.', 'success');
+    showTicket = true;
+    return status('Ticket ready. Next, show it at the door.', 'success');
   }
   await refresh();
   if (!guests || seatsTaken(guests) >= event.cap) throw new Error(guests ? 'The last place was just taken. Nothing was paid.' : 'Could not check free places. Nothing was paid.');
@@ -275,6 +297,7 @@ async function buy() {
     throw new Error('No trust path to the organizer yet, or not enough CRC. Nothing was paid. Send the organizer the message below, then try again.');
   }
   if (!moved) { mark(0); ticketKey = ''; throw new Error('No CRC moved on chain. You were not charged.'); }
+  showTicket = true;
   const found = await refreshUntil(() => guests?.some((g) => g.hash === hash));
   if (!found) return status('Paid. Your ticket appears here once the payment is indexed.', 'success');
   status(kept ? 'Paid. Save your ticket now.' : 'Paid. This browser blocks storage: copy the ticket link before you leave.', 'success');
@@ -365,6 +388,7 @@ async function onScan(text) {
     if (r.code === 'not-paid' && !guests) r.message = 'The guest list could not be read. Check your connection.';
   }
   if (r.ok) setCheckin(r.guest.hash);
+  if (r.ok && demo) demo.last = text;
   verdict(r);
   renderDoor();
 }
@@ -409,9 +433,10 @@ $('door-import-form').addEventListener('submit', (ev) => { ev.preventDefault(); 
 for (const b of document.querySelectorAll('[data-demo]')) {
   b.addEventListener('click', () => {
     const seen = checkins();
-    const i = b.dataset.demo === 'again' ? demo.list.findIndex((g) => seen[g.hash]) : demo.list.findIndex((g) => !seen[g.hash]);
     if (b.dataset.demo === 'forged') return onScan(ticketCode(event.id, newSecret()));
-    if (i < 0) return status(b.dataset.demo === 'again' ? 'Scan a guest first.' : 'Every demo guest is already here.');
+    if (b.dataset.demo === 'again') return onScan(demo.last);
+    const i = demo.list.findIndex((g) => !seen[g.hash]);
+    if (i < 0) return status('Every demo guest is already here.');
     status('');
     onScan(ticketCode(event.id, demo.secrets[i]));
   });
@@ -435,12 +460,28 @@ $('signup').addEventListener('click', () => action(async () => {
 $('trust-form').addEventListener('submit', (ev) => {
   ev.preventDefault();
   action(async () => {
-    const tx = trustTx(me, $('friend').value);
-    status('Confirm in your wallet…');
+    const from = me;
+    const friend = $('friend').value.trim();
+    const tx = trustTx(from, friend);
+    // The Hub replaces the old expiry, so a second call would cut an open-ended trust down to 30 days.
+    status('Checking who you already trust…');
+    let until;
+    try {
+      until = await trustExpiry(from, friend);
+    } catch (e) {
+      console.error(e);
+      throw new Error('Could not check whether you already trust this address, so nothing was sent. Try again.');
+    }
+    if (trustIsLonger(until)) {
+      return status(`You already trust this address ${trustEnd(until)}, so nothing was sent. If the payment still fails, your guest may not have enough CRC.`);
+    }
+    if (me !== from) throw new Error('The account changed, so nothing was sent.');
+    status(`Confirm in your wallet: trust ${short(friend)} for ${TRUST_DAYS} days.`);
     const hashes = await sendTransactions([tx]);
-    const receipt = await waitReceipt(hashes.at(-1));
-    if (receipt.status !== 'success') throw new Error('The trust transaction failed.');
-    status(`Trust sent for ${TRUST_DAYS} days. Your guest can try again.`, 'success');
+    if (!hashes?.length) throw new Error('The wallet gave no transaction id, so this page cannot confirm the trust.');
+    status('Waiting for confirmation…');
+    if (!trustSet(await waitReceipt(hashes.at(-1)), from, friend)) throw new Error('The trust was not set on chain.');
+    status(`Trust confirmed for ${TRUST_DAYS} days. Your guest can try again.`, 'success');
   });
 });
 
@@ -449,9 +490,10 @@ function showEvent(e) {
   $('ev-when').textContent = new Date(e.start * 1000).toLocaleString([], { dateStyle: 'full', timeStyle: 'short' });
   $('ev-place').textContent = e.place;
   $('ev-price').textContent = `${formatCrc(e.price)} CRC ${e.deposit ? 'deposit' : 'per ticket'}`;
-  $('ev-kind').textContent = e.deposit
-    ? 'The organizer says they will send the deposit back to guests who show up. The CRC goes straight to them, so this is a promise and not an escrow. Only pay people you trust.'
-    : 'The CRC goes straight to the organizer, who keeps it.';
+  // What the organizer's return button would offer the day after the event for a deposit paid now.
+  const now = Date.now() / 1000;
+  const back = returnAmount({ amount: e.price, time: now }, Math.max(now, e.start) + 86400);
+  $('ev-back').textContent = `For ${formatCrc(e.price)} CRC paid now, a return the day after the event would be about ${formatCrc(back)} CRC.`;
 }
 
 async function open(e) {
@@ -515,7 +557,8 @@ $('create-form').addEventListener('submit', (ev) => {
     });
     store.set('events', [encodeEvent(e), ...store.get('events', [])].slice(0, 30));
     status('Event created. Copy the link and keep it.', 'success');
-    open(e);
+    // The invite QR code and the copy button in view, clear of the message at the bottom.
+    open(e).then(() => $('qr').decode()).then(() => $('copy-link').scrollIntoView({ block: 'center' })).catch(console.error);
   } catch (e) {
     status(e.message, 'error');
   }
@@ -532,8 +575,17 @@ function setRole(role) {
   $('door').classList.toggle('hidden', role !== 'door');
   $('event').classList.toggle('hidden', role === 'door');
   $('tickets').classList.toggle('hidden', role !== 'guest');
+  $('demo-step').textContent = {
+    guest: 'You are a guest. Pay the deposit to get a ticket.',
+    door: 'You help at the door. Ada and Bruno are already in. Try the buttons, then go on to 3 Organizer.',
+    organizer: 'You are the organizer. In a real event, you first copy the check-in code from the door phone to this page.',
+  }[role];
   render();
+  window.scrollTo(0, 0);
+  // On a laptop or a small phone the batch return would start below the fold.
+  if (role === 'organizer') $('return-all').scrollIntoView({ block: 'nearest' });
 }
+$('demo-to-organizer').addEventListener('click', () => setRole('organizer'));
 for (const b of document.querySelectorAll('[data-role]')) b.addEventListener('click', () => setRole(b.dataset.role));
 
 onWalletChange((address) => {
@@ -553,6 +605,7 @@ function load(raw, decoded) {
 if (params.get('demo')) {
   demo = makeDemo();
   ({ event, list: guests, names } = demo);
+  store.set(`in:${event.id}`, demo.arrived);
   for (const id of ['demo-note', 'demo-scans']) $(id).classList.remove('hidden');
   for (const node of [$('scan'), $('refresh'), ...document.querySelectorAll('.real')]) node.classList.add('hidden');
   $('door-title').textContent = event.title;
