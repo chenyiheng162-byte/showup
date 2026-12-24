@@ -3,12 +3,18 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://chenyiheng162-byte.github.io/showup/" />
+  <meta property="og:title" content="ShowUp: RSVP deposits and tickets in CRC" />
+  <meta property="og:description" content="Guests put down a few CRC to RSVP. Scan their ticket at the door, then send the deposit back." />
+  <meta property="og:image" content="https://raw.githubusercontent.com/chenyiheng162-byte/showup/main/screenshots/rsvp.png" />
+  <meta name="twitter:card" content="summary" />
   <meta name="referrer" content="no-referrer" />
   <meta name="description" content="RSVP deposits and tickets in CRC, with a QR check-in at the door. No backend." />
   <title>ShowUp — RSVP deposits and tickets in CRC</title>
   <link rel="icon" href="./logo.svg" />
-  <script type="module" crossorigin src="./assets/index-BI53C74P.js"></script>
-  <link rel="stylesheet" crossorigin href="./assets/index-BDcU2rrL.css">
+  <script type="module" crossorigin src="./assets/index-C1LyDN9a.js"></script>
+  <link rel="stylesheet" crossorigin href="./assets/index-DkKkwo5H.css">
 </head>
 <body>
   <main>
@@ -26,6 +32,17 @@
       <div class="card">
         <p class="big">People who pay a small deposit turn up.</p>
         <p class="muted">Guests put down a few CRC to RSVP. You scan their ticket at the door, then send the deposit back. Or sell ordinary tickets.</p>
+        <div id="outside" class="hidden">
+          <a id="enter" class="button secondary" target="_blank" rel="noreferrer">Open in Circles to create an event</a>
+          <h3>How it works</h3>
+          <ol>
+            <li>You create an event and share one link. Guests pay the deposit in CRC and get a QR ticket.</li>
+            <li>At the door, any phone browser scans the tickets. That page holds no wallet.</li>
+            <li>You send the deposits back, up to ten guests in one confirmation.</li>
+          </ol>
+          <p class="muted">Deposits go straight to the organizer. It is a promise, not an escrow.</p>
+          <p class="muted"><a href="./demo.mp4" target="_blank" rel="noreferrer">Watch the video</a> · <a href="https://github.com/chenyiheng162-byte/showup" target="_blank" rel="noreferrer">Source code</a></p>
+        </div>
         <form id="create-form">
           <label>Event name <input id="title" maxlength="60" required placeholder="Community dinner" /></label>
           <label>Where <input id="place" maxlength="80" placeholder="Kitchen, 2nd floor" /></label>
@@ -43,6 +60,7 @@
         <a id="demo-link" class="button secondary" href="?demo=1">Try the demo, no wallet needed</a>
       </div>
       <div id="mine" class="card hidden"><h2>Your events</h2><ul id="mine-list"></ul></div>
+      <p class="muted family">More Circles tools by the same builder: <a href="https://chenyiheng162-byte.github.io/crc-split/" target="_blank" rel="noreferrer">CRC Split</a> (split one bill), <a href="https://chenyiheng162-byte.github.io/tillbook/" target="_blank" rel="noreferrer">Tillbook</a> (monthly books).</p>
     </section>
 
     <section id="event" class="hidden">
@@ -81,6 +99,7 @@
         <div class="card">
           <h2>Guests</h2>
           <p id="summary" class="muted"></p>
+          <p id="fade" class="muted hidden">A return can be slightly under the price: CRC lose about 7% a year while held, so you send back what is left of that payment.</p>
           <button id="return-all" type="button" class="hidden"></button>
           <ul id="guests" class="guests"></ul>
           <button id="refresh" type="button" class="secondary">Refresh</button>
