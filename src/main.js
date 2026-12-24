@@ -137,7 +137,7 @@ function render() {
     : `${have ? 'Pay for one more person' : event.deposit ? 'Pay deposit' : 'Buy ticket'} · ${formatCrc(event.price)} CRC`);
   $('buy').classList.toggle('secondary', have);
   $('buy').classList.toggle('hidden', outside || (have && free === 0));
-  $('signup').classList.toggle('hidden', Boolean(me) || !isMiniappMode());
+  for (const id of ['signup', 'signin-hint']) $(id).classList.toggle('hidden', Boolean(me) || !isMiniappMode());
   renderTickets();
   if (own) renderGuests();
 }
