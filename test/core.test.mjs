@@ -16,10 +16,10 @@ function chain() {
   const receipts = new Map();
   const rows = [];
   let block = 0;
-  const send = (from, to, amount, note, { status = 'success', address = c.HUB, tx, moved = amount } = {}) => {
+  const send = (from, to, amount, note, { status = 'success', address = c.HUB, tx, moved = amount, time } = {}) => {
     block++;
     const hash = tx ?? `0x${String(block).padStart(64, '0')}`;
-    rows.push({ blockNumber: block, transactionIndex: 0, timestamp: 1000 + block, transactionHash: hash, from, to, data: encodeCrcV2TransferData([note], 1) });
+    rows.push({ blockNumber: block, transactionIndex: 0, timestamp: time ?? 1000 + block, transactionHash: hash, from, to, data: encodeCrcV2TransferData([note], 1) });
     const log = { address, topics: encodeEventTopics({ abi, eventName: 'StreamCompleted', args: { operator: from, from, to } }), data: encodeAbiParameters([{ type: 'uint256[]' }, { type: 'uint256[]' }], [[1n], [moved]]) };
     const old = receipts.get(hash);
     receipts.set(hash, { status, logs: [...(old?.logs ?? []), ...(moved ? [log] : [])] });
@@ -92,6 +92,18 @@ test('chain order decides who gets the last place; a return frees it', async () 
   assert.deepEqual(states(await ch.list(e)), ['valid', 'valid', 'over']);
   ch.send(ORG, A, crc('4.99'), c.backNote(e.id, hs[0]));
   assert.deepEqual(states(await ch.list(e)), ['returned', 'valid', 'valid']);
+});
+
+test('a deposit returned once the doors are open keeps its place, so nobody on the waiting list turns into a no-show', async () => {
+  const e = make({ cap: 1 }); const ch = chain(); const hs = [1, 2].map(() => c.ticketHash(e.id, c.newSecret()));
+  ch.send(A, ORG, crc(5), c.payNote(e.id, hs[0]));
+  ch.send(B, ORG, crc(5), c.payNote(e.id, hs[1]));
+  ch.send(ORG, A, crc(5), c.backNote(e.id, hs[0]), { time: e.start - 600 });
+  const list = await ch.list(e);
+  assert.deepEqual(states(list), ['returned', 'over']);
+  assert.equal(c.seatsTaken(list), 1);
+  assert.deepEqual(c.importCheckins(c.exportCheckins(e.id, { [hs[0]]: 1 }), e, list), [hs[0]], 'attendance survives the return');
+  assert.deepEqual(c.nextBatch(list, { [hs[0]]: 1 }).map((g) => g.hash), [hs[1]], 'the waiting guest is owed CRC');
 });
 
 test('short and repeated payments are flagged, and a return only settles its own payer', async () => {

@@ -5,7 +5,7 @@ import {
   makeEvent, decodeEvent, encodeEvent, formatCrc, hostLink, doorLink, ticketLink, newSecret, isSecret, ticketHash, payNote, backNote, ticketCode,
   streamedAmount, seatsTaken, returnAmount, checkTicket, exportCheckins, importCheckins, trustTx, TRUST_DAYS, nextBatch,
 } from './core.js';
-import { buildTransfer, buildBatch, guestList, loadNames, waitReceipt } from './chain.js';
+import { buildTransfer, buildBatch, dryRun, guestList, loadNames, waitReceipt } from './chain.js';
 import { makeDemo } from './demo.js';
 import { startScanner } from './door.js';
 
@@ -128,7 +128,7 @@ function render() {
   $('organizer').classList.toggle('hidden', !own);
   const have = myTickets().length > 0;
   $('buy').disabled = !me || busy || over || !free;
-  $('buy').textContent = !me ? 'Open in Circles to RSVP'
+  $('buy').textContent = !me ? (isMiniappMode() ? 'Sign in to RSVP' : 'Open in Circles to RSVP')
     : over ? 'This event is over'
       : free === 0 ? 'Sold out'
         : `${have ? 'Pay for one more person' : event.deposit ? 'Pay deposit' : 'Buy ticket'} · ${formatCrc(event.price)} CRC`;
@@ -193,25 +193,28 @@ function guestRow(g, side) {
 const justSent = (g) => Date.now() - (store.get(`back:${event.id}`, {})[g.hash + g.from] ?? 0) < RECENT;
 const nextReturns = () => nextBatch(guests ?? [], checkins(), justSent);
 
+function withSeen(row, g, seen) {
+  if (seen[g.hash]) row.querySelector('small').append(el('span', { className: 'in', textContent: ' · ✓ was here' }));
+  return row;
+}
+
 function renderGuests() {
   if (!guests) return;
   const seen = checkins();
-  const inside = guests.filter((g) => g.state === 'valid' && seen[g.hash]).length;
+  const inside = guests.filter((g) => g.seat && seen[g.hash]).length;
   $('summary').textContent = `${seatsTaken(guests)} paid · ${inside} checked in · ${guests.filter((g) => g.state === 'returned').length} returned`;
   const batch = nextReturns();
   $('return-all').classList.toggle('hidden', !event.deposit || batch.length < 2);
   $('return-all').disabled = busy;
   $('return-all').textContent = `Return ${batch.length} deposits at once · ${formatCrc(batch.reduce((n, g) => n + returnAmount(g), 0n))} CRC`;
   $('guests').replaceChildren(...guests.map((g) => {
-    if (g.state === 'returned') return guestRow(g, '');
+    if (g.state === 'returned') return withSeen(guestRow(g, ''), g, seen);
     if (justSent(g)) return guestRow(g, el('span', { className: 'in', textContent: 'Return sent…' }));
     const amount = returnAmount(g);
     const button = el('button', { type: 'button', disabled: busy, textContent: `Return ${formatCrc(amount)} CRC` });
     if (!(event.deposit && seen[g.hash])) button.className = 'secondary';
     button.addEventListener('click', () => action(() => giveBack(g, amount)));
-    const row = guestRow(g, button);
-    if (seen[g.hash]) row.querySelector('small').append(el('span', { className: 'in', textContent: ' · ✓ was here' }));
-    return row;
+    return withSeen(guestRow(g, button), g, seen);
   }));
   if (!guests.length) $('guests').replaceChildren(el('li', { className: 'muted', textContent: 'Nobody has paid yet. Share the event link.' }));
 }
@@ -221,6 +224,8 @@ function renderGuests() {
 async function pay(to, amount, note, onSent) {
   status('Finding a trust path…');
   const txs = await buildTransfer(me, to, amount, note);
+  const arrives = await dryRun(me, to, txs);
+  if (arrives !== null && arrives < amount) throw new Error('A test run shows this transfer would not arrive in full. Nothing was sent. Try again in a minute.');
   status(`Confirm in your wallet: ${formatCrc(amount)} CRC to ${nameOf(to)} (${to}).`);
   const hashes = await sendTransactions(txs);
   onSent();
@@ -244,7 +249,7 @@ async function buy() {
   if (demo) {
     const secret = newSecret();
     demo.secrets.push(secret);
-    demo.list.push({ hash: ticketHash(event.id, secret), from: me, amount: event.price, time: Math.floor(Date.now() / 1000), tx: '', state: 'valid' });
+    demo.list.push({ hash: ticketHash(event.id, secret), from: me, amount: event.price, time: Math.floor(Date.now() / 1000), tx: '', state: 'valid', seat: true });
     store.set(`tickets:${event.id}`, [...store.get(`tickets:${event.id}`, []), { secret, sent: 1 }]);
     return status('Demo payment done. In Circles, your wallet asks you to confirm the amount and the recipient first.', 'success');
   }
@@ -324,12 +329,13 @@ async function giveBack(guest, amount) {
 
 function renderDoor() {
   const seen = checkins();
-  const valid = (guests ?? []).filter((g) => g.state === 'valid');
+  const valid = (guests ?? []).filter((g) => g.seat);
   $('door-count').textContent = valid.filter((g) => seen[g.hash]).length;
   $('door-total').textContent = guests ? `of ${valid.length} guests are here` : 'Reading the guest list…';
   const q = $('search').value.trim().toLowerCase();
   const hits = valid.filter((g) => !q || `${nameOf(g.from)} ${g.from} ${ticketNo(g.hash)}`.toLowerCase().includes(q));
   $('door-guests').replaceChildren(...hits.map((g) => {
+    if (g.state === 'returned') return withSeen(guestRow(g, ''), g, seen);
     const button = el('button', { type: 'button', className: 'secondary', textContent: seen[g.hash] ? 'Undo' : 'Check in' });
     button.addEventListener('click', () => { setCheckin(g.hash, !seen[g.hash]); renderDoor(); });
     return guestRow(g, seen[g.hash] ? el('div', {}, el('span', { className: 'in', textContent: '✓ here ' }), button) : button);
@@ -486,7 +492,11 @@ function home() {
 $('create-form').addEventListener('submit', (ev) => {
   ev.preventDefault();
   try {
-    if (!me) throw new Error('Open this app inside Circles, so it knows where the CRC should go. You can try the demo without a wallet.');
+    if (!me) {
+      throw new Error(isMiniappMode()
+        ? 'Sign in to Circles first, so the app knows where the CRC should go. You can try the demo without a wallet.'
+        : 'Open this app inside Circles, so it knows where the CRC should go. You can try the demo without a wallet.');
+    }
     const e = makeEvent({
       to: me, title: $('title').value, place: $('place').value, start: Math.floor(new Date($('start').value).getTime() / 1000),
       price: $('price').value, cap: $('cap').value, deposit: document.querySelector('[name=kind]:checked').value === 'd',

@@ -10,14 +10,18 @@ const NOTE = 'showup:feedfacecafebeef:feedfacecafebeeffeedfacecafebeef';
 const client = createPublicClient({ chain: gnosis, transport: http('https://rpc.aboutcircles.com/') });
 const rpc = new CirclesRpc('https://rpc.aboutcircles.com/');
 const head = await client.getBlockNumber();
-const logs = await client.getLogs({ address: HUB, fromBlock: head - 60000n, toBlock: head,
-  event: parseAbiItem('event StreamCompleted(address indexed operator, address indexed from, address indexed to, uint256[] ids, uint256[] amounts)') });
+const event = parseAbiItem('event StreamCompleted(address indexed operator, address indexed from, address indexed to, uint256[] ids, uint256[] amounts)');
+const logs = [];
+// Small ranges: the node cuts long answers short without an error.
+for (let end = head - 95_000n; end <= head; end += 5000n) {
+  logs.push(...await client.getLogs({ address: HUB, fromBlock: end - 4999n, toBlock: end, event }));
+}
 console.log('recent streams:', logs.length);
 
 // 1) indexer annotation rows line up with Hub events
 let matched = 0;
 let checked = 0;
-for (const to of [...new Set(logs.map((l) => l.args.to).reverse())].slice(0, 80)) {
+for (const to of [...new Set(logs.map((l) => l.args.to).reverse())].slice(0, 120)) {
   const page = await rpc.transaction.getTransferData(to, 'received', null, null, null, 10);
   for (const r of page.results) {
     if (!annotationText(r.data) || r.from === r.to) continue;
@@ -68,5 +72,4 @@ for (const from of [...senders.keys()].slice(0, 12)) {
   batched++;
   break;
 }
-if (!matched) console.log('note: no annotated transfer among recent receivers, so check 1 had nothing to compare');
-assert.ok(simulated && batched);
+assert.ok(matched && simulated && batched);

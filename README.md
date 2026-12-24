@@ -9,7 +9,9 @@ Free events lose people who said yes and never came. With ShowUp a guest puts do
 | ![RSVP](screenshots/rsvp.png) | ![Ticket](screenshots/ticket.png) | ![Door](screenshots/door.png) | ![Organizer](screenshots/demo-organizer.png) |
 
 ## Try it in one minute, without a wallet
-Open https://chenyiheng162-byte.github.io/showup/?demo=1. It shows the real screens with invented guests: get a ticket as a guest, scan it at the door, try a used or forged ticket, then return the deposits as the organizer.
+Open https://chenyiheng162-byte.github.io/showup/?demo=1. It shows the real screens with invented guests: get a ticket as a guest, scan it at the door, try a used or forged ticket, then return the deposits as the organizer. The same run as a [short video](https://chenyiheng162-byte.github.io/showup/demo.mp4).
+
+To test with real CRC you need two Circles accounts, because an organizer cannot buy their own ticket. Use a small price such as 0.05 CRC.
 
 ## Use it
 1. Open `https://circles.gnosis.io/playground?url=<app url>` and create an event: name, time, CRC per person, places, deposit or ticket.
@@ -22,6 +24,7 @@ Open https://chenyiheng162-byte.github.io/showup/?demo=1. It shows the real scre
 - Deposits, ticket sales and returns are trust-path transfers built with `TransferBuilder` (`@aboutcircles/sdk-transfers`), straight between guest and organizer.
 - Each payment carries a CrcV2 annotation `showup:<event id>:<ticket hash>`, each return `showback:<event id>:<ticket hash>`.
 - The guest list is rebuilt from the chain on every device. A note only finds a candidate transaction; the amount is taken from the Hub `StreamCompleted` event, so a fake note creates nothing.
+- Before the wallet opens, a payment is run on a copy of the current chain state (`eth_simulateV1`). If the node reports that the CRC would not arrive in full, the app stops there.
 - Returning many deposits: each transfer gets its own trust path, then the whole batch is run on a copy of the current chain state (`eth_simulateV1`). A transfer that would fail or move too little is left out before the wallet opens, so one bad path does not block the others.
 - A guest without an account can open the host's sign-up dialog. A guest without a trust path gets a ready message for the organizer, who can trust that address for 30 days after a plain warning.
 
@@ -36,7 +39,7 @@ The chain holds only a hash. The QR code holds the secret behind it, made on the
 ## Limits
 - Whoever has the ticket link or a photo of the QR can use it once. The first scan wins.
 - Check-ins live on the door phone. Two doors do not see each other live; merge them with the check-in code.
-- If two guests pay for the last place at the same moment, chain order decides. The later one is on the waiting list and moves up if a deposit is returned.
+- If two guests pay for the last place at the same moment, chain order decides. The later one is on the waiting list and moves up if a deposit is returned more than 2 hours before the start. After that nobody moves up, and their CRC is part of the batch return.
 - Event title and place travel in the link only. Payments, amounts and addresses are public chain data.
 - The 1000 newest annotated transfers in each direction of the organizer are read. The app says so when there are more.
 - Up to 300 places. A batch return takes up to 10 guests and one ticket per person at a time; press the button again for the rest.
@@ -49,7 +52,7 @@ npm test            # logic, offline
 npm run test:live   # read-only on Gnosis mainnet: finds annotated transfers, simulates a payment and a batch return
 npm run test:host   # build, then headless Chrome in a mock Circles host: create, pay, ticket, camera scan, single and batch return, demo
 ```
-In `test:host` the trust paths are real, but the payment receipt is simulated. No transaction has been signed with a real wallet yet.
+In `test:host` the trust paths are real, but the payment receipt is simulated. Not tested yet: a transaction signed with a real wallet, the camera of a real phone, and the app inside the real Circles host.
 
 `npm run build` writes a static site to `dist/`; any static host works.
 

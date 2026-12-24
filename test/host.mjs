@@ -12,7 +12,7 @@ import { createPublicClient, http, parseAbi, parseAbiItem, encodeAbiParameters, 
 import { gnosis } from 'viem/chains';
 import { encodeCrcV2TransferData } from '@aboutcircles/sdk-utils';
 import { HUB, makeEvent, encodeEvent, exportCheckins, payNote } from '../src/core.js';
-import { buildTransfer, buildBatch } from '../src/chain.js';
+import { buildTransfer, buildBatch, dryRun } from '../src/chain.js';
 
 const dist = new URL('../dist/', import.meta.url).pathname;
 const types = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.svg': 'image/svg+xml' };
@@ -119,11 +119,22 @@ const inject = `(() => {
 // Pick a real pair that the pathfinder can serve in both directions, so payment and return can be built.
 const client = createPublicClient({ chain: gnosis, transport: http('https://rpc.aboutcircles.com/') });
 const head = await client.getBlockNumber();
-const logs = await client.getLogs({ address: HUB, fromBlock: head - 5000n, toBlock: head, event: parseAbiItem('event StreamCompleted(address indexed operator, address indexed from, address indexed to, uint256[] ids, uint256[] amounts)') });
+const streams = parseAbiItem('event StreamCompleted(address indexed operator, address indexed from, address indexed to, uint256[] ids, uint256[] amounts)');
+const logs = [];
 const PRICE = parseUnits('0.05', 18);
-for (const { args: { from, to } } of logs.slice(-150).reverse()) {
-  if (from === to) continue;
-  try { await buildTransfer(from, to, PRICE, 'test'); await buildTransfer(to, from, PRICE, 'test'); pair = { guest: getAddress(from), org: getAddress(to) }; break; } catch { /* no path */ }
+// A found path can still revert on chain, so the pair must also pass a dry run both ways.
+const works = async (a, b) => {
+  try { return (await dryRun(a, b, await buildTransfer(a, b, PRICE, 'test'))) === PRICE; } catch { return false; }
+};
+const tried = new Set();
+for (let end = head; !pair && head - end < 100_000n; end -= 5000n) {
+  const part = (await client.getLogs({ address: HUB, fromBlock: end - 4999n, toBlock: end, event: streams })).reverse();
+  logs.push(...part);
+  for (const { args: { from, to } } of part) {
+    if (from === to || tried.has(from + to)) continue;
+    tried.add(from + to);
+    if (await works(from, to) && await works(to, from)) { pair = { guest: getAddress(from), org: getAddress(to) }; break; }
+  }
 }
 assert.ok(pair, 'no live pair with trust paths both ways');
 // A sender with two reachable receivers, for the batch return.
@@ -267,7 +278,7 @@ try {
   await until(`return $('return-all').textContent.startsWith('Return 2 deposits at once')`, 'batch button');
   const before = sent.length;
   await app(`$('return-all').click()`);
-  await until(`return $('summary').textContent === '0 paid · 0 checked in · 2 returned' && $('status').textContent === 'Returned 2 deposits.'`, 'batch return');
+  await until(`return $('summary').textContent === '2 paid · 2 checked in · 2 returned' && $('status').textContent === 'Returned 2 deposits.'`, 'batch return');
   assert.equal(sent.length, before + 1);
   console.log('ok two deposits go back in one confirmation,', sent.at(-1).length, 'calls');
 
@@ -282,28 +293,50 @@ try {
   await until(`return !$('signup').classList.contains('hidden') && $('buy').disabled`, 'signed-out view');
   await app(`$('signup').click()`);
   await until(`return $('status').textContent.includes('mock host: closed')`, 'signup');
+  await host({});
+  await until(`return $('badge').textContent === 'Not signed in'`, 'signed-out home');
+  await app(`$('title').value = 'x'; $('create-form').requestSubmit();`);
+  await until(`return $('status').textContent.startsWith('Sign in to Circles first')`, 'signed-out create');
   await go(`${base}/?data=broken`);
   await until(`return $('status').textContent.includes('damaged') && !$('home').classList.contains('hidden')`, 'damaged link');
+  const frames = [];
+  const film = async (seconds, caption) => {
+    await new Promise((r) => setTimeout(r, 350));
+    await app(`const bar = d.createElement('div'); bar.id = 'caption'; bar.textContent = ${JSON.stringify(caption)}; bar.style.cssText = 'position:fixed;left:0;right:0;bottom:0;padding:18px 12px;background:#0e0e0e;color:#fff;font:600 19px system-ui;text-align:center;z-index:9'; d.body.append(bar);`);
+    frames.push({ seconds, png: (await cdp('Page.captureScreenshot')).result.data });
+    await app(`$('caption').remove();`);
+  };
   await go(`${base}/?demo=1`);
   await until(`return $('buy').textContent === 'Pay deposit · 5 CRC' && !$('buy').disabled`, 'demo guest');
+  await film(4, '1. A guest opens the event');
   await app(`$('buy').click()`);
   await until(`return d.querySelector('.ticket .qr')?.naturalWidth > 0`, 'demo ticket');
+  await app(`$('status').classList.add('hidden'); d.querySelector('.ticket').scrollIntoView({ block: 'center' });`);
+  await film(4, 'The deposit becomes a QR ticket');
   await app(`d.querySelector('.ticket button').click()`);
   await until(`return $('door-total').textContent === 'of 6 guests are here' && $('verdict-sub').textContent.startsWith('You (demo guest)')`, 'demo ticket scanned');
+  await app(`w.scrollTo(0, 0)`);
+  await film(4, '2. At the door: the ticket gets in');
 
   await app(`d.querySelector('[data-demo=forged]').click()`);
   await until(`return $('verdict-sub').textContent.includes('No payment found')`, 'demo forged');
+  await film(3, 'A forged ticket is refused');
   await app(`d.querySelector('[data-demo=ok]').click()`);
   await until(`return $('door-count').textContent === '2'`, 'demo ok');
   await shot('demo');
   await app(`d.querySelector('[data-demo=again]').click()`);
   await until(`return $('verdict-sub').textContent.includes('Already checked in')`, 'demo again');
+  await film(3, 'The same ticket does not work twice');
   await app(`d.querySelector('[data-role=organizer]').click()`);
   await until(`return $('return-all').textContent.startsWith('Return 2 deposits at once')`, 'demo organizer');
   assert.ok(await app(`return !$('link').offsetParent && !$('open-door').offsetParent`), 'demo must not offer a real event link');
   await shot('demo-organizer');
+  await app(`$('guests').closest('.card').scrollIntoView({ block: 'center' })`);
+  await film(4, '3. The organizer sees who came');
   await app(`$('return-all').click()`);
-  await until(`return $('summary').textContent === '4 paid · 0 checked in · 2 returned'`, 'demo returns');
+  await until(`return $('summary').textContent === '6 paid · 2 checked in · 2 returned'`, 'demo returns');
+  await film(4, 'Deposits go back in one confirmation');
+  if (process.env.FRAMES) writeFileSync(process.env.FRAMES, JSON.stringify(frames));
   console.log('ok no-path help, signed-out view, damaged link and demo');
 
   await cdp('Emulation.setDeviceMetricsOverride', { width: 320, height: 640, deviceScaleFactor: 1, mobile: false });

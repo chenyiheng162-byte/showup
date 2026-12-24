@@ -4,7 +4,7 @@ import { TransferBuilder } from '@aboutcircles/sdk-transfers';
 import { circlesConfig, encodeCrcV2TransferData } from '@aboutcircles/sdk-utils';
 import { createPublicClient, http, hexToBytes, getAddress } from 'viem';
 import { gnosis } from 'viem/chains';
-import { buildGuestList, pickBatch } from './core.js';
+import { buildGuestList, pickBatch, streamedAmount } from './core.js';
 
 let clients;
 function net() {
@@ -28,7 +28,18 @@ export async function buildTransfer(from, to, amount, note) {
 export async function simulateCalls(from, txs) {
   const calls = txs.map(({ to, data, value }) => ({ from, to, data, value }));
   const [block] = await net().evm.request({ method: 'eth_simulateV1', params: [{ blockStateCalls: [{ calls }] }, 'latest'] });
-  return block.calls.map((c) => ({ ok: c.status === '0x1', logs: c.logs ?? [] }));
+  return block.calls.map((c) => ({ ok: c.status === '0x1', logs: c.logs ?? [], error: c.error?.message ?? '' }));
+}
+
+/**
+ * CRC that would reach `to`, or null when the node could not tell. That includes its own gas cap: long paths can hit it,
+ * which says nothing about the real transaction.
+ */
+export async function dryRun(from, to, txs) {
+  let results;
+  try { results = await simulateCalls(from, txs); } catch { return null; }
+  if (results.some((r) => /out of gas/i.test(r.error))) return null;
+  return streamedAmount({ status: results.every((r) => r.ok) ? 'success' : 'reverted', logs: results.flatMap((r) => r.logs) }, from, to);
 }
 
 /**

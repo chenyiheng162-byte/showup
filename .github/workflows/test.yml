@@ -1,0 +1,24 @@
+name: test
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm test
+      # Builds, then runs the app in headless Chrome inside a mock Circles host. Trust paths are read from Gnosis mainnet.
+      - run: npm run test:host
+        env:
+          CHROME: google-chrome
+      - uses: actions/upload-artifact@v6
+        with:
+          name: site
+          path: dist
+          if-no-files-found: error

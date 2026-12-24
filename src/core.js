@@ -5,6 +5,8 @@ import {
 
 export const HUB = '0xc12C1E50ABB450d6205Ea2C3Fa861b3B834d13e8';
 export const TRUST_DAYS = 30;
+/** Doors open before the start. A return from then on goes to a guest who had the place. */
+const DOORS = 2 * 3600;
 const MAX_PRICE = 10_000n * 10n ** 18n;
 const YEAR = 365.25 * 86400;
 
@@ -129,9 +131,11 @@ export async function buildGuestList(event, received, sent, getReceipt) {
   paid.sort((a, b) => a.blockNumber - b.blockNumber || a.transactionIndex - b.transactionIndex);
 
   const pot = new Map();
+  const lastBack = new Map();
   for (const r of returned) {
     const key = `${r.hash}:${r.to}`.toLowerCase();
     pot.set(key, (pot.get(key) ?? 0n) + r.amount);
+    lastBack.set(key, Math.max(lastBack.get(key) ?? 0, r.timestamp));
   }
   const used = new Set();
   let seats = 0;
@@ -141,19 +145,25 @@ export async function buildGuestList(event, received, sent, getReceipt) {
     const key = `${r.hash}:${r.from}`.toLowerCase();
     const left = pot.get(key) ?? 0n;
     let state = 'valid';
-    // Returned CRC may have faded a little since the payment, hence 90 %.
-    if (left * 10n >= r.amount * 9n) { state = 'returned'; pot.set(key, left > r.amount ? left - r.amount : 0n); }
-    else if (used.has(r.hash)) state = 'duplicate';
+    if (used.has(r.hash)) state = 'duplicate';
     else if (r.amount < event.price) state = 'short';
     else if (seats >= event.cap) state = 'over';
-    if (state === 'valid') seats++;
+    let seat = state === 'valid';
+    // Returned CRC may have faded a little since the payment, hence 90 %.
+    if (left * 10n >= r.amount * 9n) {
+      state = 'returned';
+      pot.set(key, left > r.amount ? left - r.amount : 0n);
+      // Cancelled before the doors open: the place is free again. Returned later: the guest had the place, so nobody moves up.
+      seat &&= lastBack.get(key) >= event.start - DOORS;
+    }
+    if (seat) seats++;
     if (state === 'valid' || state === 'over') used.add(r.hash);
-    list.push({ hash: r.hash, from: getAddress(r.from), amount: r.amount, time: r.timestamp, tx: r.transactionHash, state });
+    list.push({ hash: r.hash, from: getAddress(r.from), amount: r.amount, time: r.timestamp, tx: r.transactionHash, state, seat });
   }
   return list;
 }
 
-export const seatsTaken = (list) => list.filter((g) => g.state === 'valid').length;
+export const seatsTaken = (list) => list.filter((g) => g.seat).length;
 
 /** CRC balances fade by 7 % a year. Returning the faded amount never costs the organizer more than what is left of the payment. */
 export function returnAmount(guest, now = Date.now() / 1000) {
@@ -168,14 +178,16 @@ export function returnAmount(guest, now = Date.now() / 1000) {
 export const BATCH = 10;
 
 /**
- * Guests for the next one-confirmation return: checked in, not returned, not just sent. One per address, because
+ * Guests for the next one-confirmation return: checked in, or paid without getting a place. Not returned, not just
+ * sent. One per address, because
  * two notes between the same pair in one transaction could not be told apart afterwards.
  */
 export function nextBatch(list, checkedIn, skip = () => false) {
   const seen = new Set();
   return list.filter((g) => {
     const who = g.from.toLowerCase();
-    if (g.state !== 'valid' || !checkedIn[g.hash] || skip(g) || seen.has(who)) return false;
+    const due = g.state === 'valid' ? checkedIn[g.hash] : g.state !== 'returned';
+    if (!due || skip(g) || seen.has(who)) return false;
     seen.add(who);
     return true;
   }).slice(0, BATCH);
@@ -226,7 +238,7 @@ export function importCheckins(text, event, list) {
   if (!m) throw new Error('Paste the whole check-in code from the door page.');
   if (m[1] !== event.id) throw new Error('This check-in code belongs to another event.');
   const wanted = new Set(m[2].split('.').filter((x) => x.length === 12));
-  return list.filter((g) => g.state === 'valid' && wanted.has(g.hash.slice(0, 12))).map((g) => g.hash);
+  return list.filter((g) => g.seat && wanted.has(g.hash.slice(0, 12))).map((g) => g.hash);
 }
 
 // ---------- trust ----------

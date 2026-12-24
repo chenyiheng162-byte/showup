@@ -11,7 +11,7 @@ export function makeDemo() {
     const from = `0x${String(i + 1).padStart(40, '0')}`;
     names.set(from, `${name} (invented)`);
     secrets.push(newSecret());
-    return { hash: ticketHash(event.id, secrets[i]), from, amount: event.price, time: now - 86400 * (6 - i), tx: '', state: 'valid' };
+    return { hash: ticketHash(event.id, secrets[i]), from, amount: event.price, time: now - 86400 * (6 - i), tx: '', state: 'valid', seat: true };
   });
   const guest = `0x${'9'.padStart(40, '0')}`;
   names.set(guest, 'You (demo guest)');
